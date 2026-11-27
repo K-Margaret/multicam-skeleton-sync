@@ -224,3 +224,25 @@ __marimo__/
 
 
 .DS_Store
+
+# Private recordings, images, model weights, and generated results.
+assets/
+outputs/
+*.mov
+*.MOV
+*.mp4
+*.avi
+*.mkv
+*.heic
+*.HEIC
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.npy
+*.npz
+*.pt
+*.pth
+*.task
+*.onnx
+CODEX_TASK*.md

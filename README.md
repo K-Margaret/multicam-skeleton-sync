@@ -1,1 +1,86 @@
 # multicam-skeleton-sync
+
+Python tools for checkerboard camera calibration and two-camera skeleton
+alignment. The stereo demonstration detects 2D COCO joints, triangulates 3D
+joints, and compares each camera's observed skeleton with its 3D reprojection.
+
+Install the Python dependencies with `pip install -r requirements.txt`. The
+stereo scripts require Keypoint R-CNN weights separately; pass their local
+path with `--weights`. No recordings, photographs, model weights, or generated
+results are included in this repository.
+
+## Camera calibration
+
+`src/calibrate_image_demo.py` demonstrates a constrained one-image
+checkerboard fit. One image cannot determine unrestricted intrinsics, so the
+script fixes focal-length equality, principal point, skew, and distortion.
+The 2 cm square size is a placeholder until physically measured.
+
+```bash
+python src/calibrate_image_demo.py \
+  --image /path/to/checkerboard.heic \
+  --out outputs/checkerboard_demo
+```
+
+`src/calibrate_two_videos.py` collects distinct board views from each
+calibration video, calls OpenCV calibration, and saves one intrinsic matrix
+and distortion vector per camera as NumPy arrays. It fixes the third radial
+distortion coefficient by default.
+
+```bash
+python src/calibrate_two_videos.py \
+  --camera1-video /path/to/camera1_checkerboard.mov \
+  --camera2-video /path/to/camera2_checkerboard.mov \
+  --out outputs/video_camera_calibration
+```
+
+## Stereo skeleton overlays
+
+`scripts/overlay_first_frame_stereo.py` handles the first frame of a paired
+recording. `scripts/overlay_all_frames_stereo.py` handles every paired frame
+and writes MP4s for both cameras. The full-video script caches pose detections
+so later modes reuse the same 2D joints. `--no-face` omits COCO face joints
+0–4 from drawing and error calculation.
+
+```bash
+python scripts/overlay_first_frame_stereo.py --weights /path/to/keypoint_model.pth
+python scripts/overlay_first_frame_stereo.py --no-face --weights /path/to/keypoint_model.pth
+python scripts/overlay_all_frames_stereo.py --weights /path/to/keypoint_model.pth
+python scripts/plot_stereo_error_over_time.py
+```
+
+Place the two private recordings locally as `camera1.mov` and `camera2.mov`
+under the directory passed to `--recordings`. Put `camera1_K.npy`,
+`camera1_dist.npy`, `camera2_K.npy`, and `camera2_dist.npy` under the directory
+passed to `--calibration`. Both directories are ignored by Git when placed at
+`assets/recordings` and `outputs/video_camera_calibration`. Use `--out` for
+generated results. The first-frame board regions can be changed with
+`--camera1-board-roi X0 Y0 X1 Y1` and `--camera2-board-roi X0 Y0 X1 Y1`.
+The camera-2 principal-point shift assumes a centered crop; set its original
+width with `--camera2-calibration-width` (or pass the recording width for no
+crop). Verify this assumption before using the transform for measurement.
+
+The additional translation mode fits a camera-frame 3D translation with
+joint-sampled RANSAC while holding rotation fixed. Its default
+`--ransac_n_points` adapts to each frame as
+`max(3, min(6, ceil(valid_joints / 3)))`; set an integer to override it.
+
+```bash
+python scripts/overlay_all_frames_stereo.py --ransac-translation
+python scripts/overlay_all_frames_stereo.py --ransac-translation --ransac_n_points 5
+```
+
+The temporal mode averages each 3D joint over frames `t-1`, `t`, and `t+1`
+before the same RANSAC translation fit. It repeats the edge frame at the start
+and end of the video and omits missing 3D joints from each mean.
+
+```bash
+python scripts/overlay_all_frames_stereo.py --temporal-average-3d
+```
+
+Both modes save camera overlays, per-frame joint arrays, JSON summaries, and
+pixel-error plots in `outputs/all_frames_stereo/`. The RANSAC video marks
+rejected joints with a red X. Pixel errors use the original recording
+resolution. Because the 3D joints are triangulated from the same two 2D
+detections, reprojection error is an in-sample stereo-consistency measure,
+not independent 3D pose accuracy. Averaging can blur joints during motion.

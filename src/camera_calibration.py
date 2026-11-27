@@ -171,6 +171,7 @@ def calibrate_from_video(
     max_samples: int = 30,
     min_laplacian_var: float = 80.0,
     min_mean_shift_px: float = 15.0,
+    calibration_flags: int = 0,
 ) -> dict:
     objpoints, imgpoints, sampled_frame_indices, image_size, stats = (
         extract_calibration_samples_from_video(
@@ -192,7 +193,7 @@ def calibrate_from_video(
         )
 
     rms, camera_matrix, dist_coeffs, rvecs, tvecs = cv2.calibrateCamera(
-        objpoints, imgpoints, image_size, None, None
+        objpoints, imgpoints, image_size, None, None, flags=calibration_flags
     )
     mean_err = compute_mean_reprojection_error(
         objpoints, imgpoints, camera_matrix, dist_coeffs, rvecs, tvecs
@@ -210,6 +211,7 @@ def calibrate_from_video(
         "objpoints": objpoints,
         "imgpoints": imgpoints,
         "sampled_frame_indices": sampled_frame_indices,
+        "calibration_flags": calibration_flags,
     }
 
 
@@ -255,8 +257,8 @@ def undistort_video(
 # --- Example usage ---
 if __name__ == "__main__":
     INNER_CORNERS = (6, 3)
-    SQUARE_SIZE_CM = 2.56  # Physical width of one checker square
-    video_path = "../data/our_videos/Chanyunocamera001_11261510_C007.MOV"
+    SQUARE_SIZE_CM = 2.0  # Placeholder until the square pitch is measured.
+    video_path = "../data/camera1_checkerboard.mov"
 
     results = calibrate_from_video(
         video_path=video_path,
