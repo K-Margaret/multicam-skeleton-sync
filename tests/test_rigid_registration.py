@@ -65,6 +65,34 @@ class RigidRegistrationTests(unittest.TestCase):
         np.testing.assert_allclose(result["translation"], translation, atol=0.005)
         self.assertGreater(result["history"][-1]["used_pairs"], 100)
 
+    def test_grouped_icp_matches_only_within_body_parts(self):
+        rng = np.random.default_rng(53)
+        source = rng.normal(size=(8, 10, 3))
+        angle = 0.2
+        rotation = np.array([[np.cos(angle), -np.sin(angle), 0],
+                             [np.sin(angle), np.cos(angle), 0],
+                             [0, 0, 1]])
+        translation = np.array([0.4, -0.1, 0.2])
+        target = source @ rotation.T + translation
+        for frame in target:
+            frame[:5] = frame[rng.permutation(5)]
+            frame[5:] = frame[5 + rng.permutation(5)]
+        mask = np.ones(source.shape[:2], dtype=bool)
+        result = fit_rigid_icp(
+            source, target, mask, mask,
+            initial_rotation=rotation,
+            initial_translation=translation + [0.01, -0.01, 0.01],
+            joint_groups={"part_a": list(range(5)), "part_b": list(range(5, 10))},
+            max_distance_m=0.2,
+        )
+        np.testing.assert_allclose(result["rotation"], rotation, atol=1e-10)
+        np.testing.assert_allclose(result["translation"], translation, atol=1e-10)
+        with self.assertRaises(ValueError):
+            fit_rigid_icp(source, target, mask, mask,
+                          initial_rotation=rotation,
+                          initial_translation=translation,
+                          joint_groups={"a": [0, 1], "b": [1, 2]})
+
     def test_per_frame_scale_matches_body_size_and_preserves_center(self):
         rng = np.random.default_rng(31)
         source = rng.normal(size=(3, 15, 3))

@@ -254,3 +254,30 @@ Face lines are absent when the saved mode excluded face errors.
 The two triangulation group figures also include dashed MediaPipe
 same-camera back-projection lines in matching group colors; their solid
 lines show stereo triangulation. Both detectors use their own joint sets.
+
+### Match 3D joints within body parts
+
+Run body-part ICP on the PnP cache generated with `--no-face`:
+
+```bash
+python scripts/fit_body_part_icp.py \
+  --input outputs/independent_3d_fit_no_face/cross_camera_joints.npz \
+  --out outputs/body_part_icp_pnp_no_face
+
+python scripts/fit_body_part_icp.py \
+  --input outputs/independent_3d_fit_no_face/cross_camera_joints.npz \
+  --per-frame-scale \
+  --out outputs/body_part_icp_scaled_pnp_no_face
+```
+
+This compares standard global ICP with (1) one global camera rotation and
+translation using nearest-neighbor matches restricted to the same body part
+and (2) a separate rotation and translation for each body part. Matching
+stays within each synchronized frame. The four disjoint parts are left
+arm/hand, right arm/hand, torso, and legs. Every fifth frame is held out
+while fitting the other frames; both held-out and full-frame refit errors
+are saved in `summary.json`. Each of the two part-based methods has Yu and
+Karla overlay MP4s and an NPZ in its own subfolder. The root folder also
+contains an error-over-time comparison and a held-out body-part bar plot.
+Separate per-part transforms form a diagnostic warp, not a single physical
+camera pose.

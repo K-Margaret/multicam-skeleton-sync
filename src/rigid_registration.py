@@ -205,11 +205,13 @@ def fit_rigid_icp(source_frames: np.ndarray, target_frames: np.ndarray,
                   source_mask: np.ndarray, target_mask: np.ndarray, *,
                   initial_rotation: np.ndarray, initial_translation: np.ndarray,
                   max_distance_m: float = 0.2, trim_fraction: float = 0.9,
-                  max_iterations: int = 50, tolerance: float = 1e-7) -> dict:
+                  max_iterations: int = 50, tolerance: float = 1e-7,
+                  joint_groups: dict[str, list[int]] | None = None) -> dict:
     """Refine one rigid transform using frame-local nearest-neighbor ICP.
 
     Joint indices are not used to choose ICP correspondences. A source joint
-    can match any target joint in the same synchronized frame. Only mutual
+    can match any target joint in the same synchronized frame, or only joints
+    in the same named group when ``joint_groups`` is supplied. Only mutual
     nearest neighbors within ``max_distance_m`` enter the trimmed rigid fit.
     The caller supplies an initial transform because ICP is a local optimizer.
     """
@@ -230,27 +232,46 @@ def fit_rigid_icp(source_frames: np.ndarray, target_frames: np.ndarray,
             or max_iterations < 1 or tolerance < 0):
         raise ValueError("ICP parameters and initial transform must be finite and valid")
 
+    group_masks = []
+    if joint_groups is None:
+        group_masks.append(np.ones(source.shape[1], dtype=bool))
+    else:
+        if not joint_groups:
+            raise ValueError("joint_groups must contain at least one group")
+        assigned = np.zeros(source.shape[1], dtype=bool)
+        for name, indices in joint_groups.items():
+            if not indices or len(set(indices)) != len(indices):
+                raise ValueError(f"Group {name} is empty or repeats a joint")
+            group_mask = np.zeros(source.shape[1], dtype=bool)
+            for joint in indices:
+                if not 0 <= joint < source.shape[1] or assigned[joint]:
+                    raise ValueError(f"Group {name} has an invalid or shared joint")
+                group_mask[joint] = True
+            assigned |= group_mask
+            group_masks.append(group_mask)
+
     source_mask &= np.isfinite(source).all(axis=2)
     target_mask &= np.isfinite(target).all(axis=2)
     history = []
     for iteration in range(max_iterations):
         matched_source, matched_target, distances = [], [], []
         for frame in range(len(source)):
-            source_points = source[frame, source_mask[frame]]
-            target_points = target[frame, target_mask[frame]]
-            if len(source_points) == 0 or len(target_points) == 0:
-                continue
-            transformed = source_points @ rotation.T + translation
-            squared = ((transformed[:, None, :] - target_points[None, :, :]) ** 2).sum(axis=2)
-            nearest_target = squared.argmin(axis=1)
-            nearest_source = squared.argmin(axis=0)
-            source_index = np.arange(len(source_points))
-            distance = np.sqrt(squared[source_index, nearest_target])
-            keep = (nearest_source[nearest_target] == source_index) & (distance <= max_distance_m)
-            if np.any(keep):
-                matched_source.append(source_points[keep])
-                matched_target.append(target_points[nearest_target[keep]])
-                distances.append(distance[keep])
+            for group_mask in group_masks:
+                source_points = source[frame, source_mask[frame] & group_mask]
+                target_points = target[frame, target_mask[frame] & group_mask]
+                if len(source_points) == 0 or len(target_points) == 0:
+                    continue
+                transformed = source_points @ rotation.T + translation
+                squared = ((transformed[:, None, :] - target_points[None, :, :]) ** 2).sum(axis=2)
+                nearest_target = squared.argmin(axis=1)
+                nearest_source = squared.argmin(axis=0)
+                source_index = np.arange(len(source_points))
+                distance = np.sqrt(squared[source_index, nearest_target])
+                keep = (nearest_source[nearest_target] == source_index) & (distance <= max_distance_m)
+                if np.any(keep):
+                    matched_source.append(source_points[keep])
+                    matched_target.append(target_points[nearest_target[keep]])
+                    distances.append(distance[keep])
         if not distances:
             raise ValueError("ICP found no frame-local 3D correspondences")
         source_pairs = np.concatenate(matched_source)
