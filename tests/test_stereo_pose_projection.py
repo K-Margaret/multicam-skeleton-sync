@@ -8,7 +8,9 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from evaluate_stereo_pose_projection import cross_project, fit_translation_scale
+from evaluate_stereo_pose_projection import (cross_project, cross_project_framewise,
+                                             fit_framewise_ransac,
+                                             fit_translation_scale)
 
 
 class StereoPoseProjectionTests(unittest.TestCase):
@@ -33,6 +35,18 @@ class StereoPoseProjectionTests(unittest.TestCase):
         np.testing.assert_allclose(projected["camera1"], expected1, atol=1e-8)
         np.testing.assert_allclose(projected["camera2"], expected2, atol=1e-8)
         self.assertTrue(positive["camera1"].all() and positive["camera2"].all())
+        fitted_r, fitted_t, inliers = fit_framewise_ransac(
+            source, target, mask, threshold_m=.01, iterations=30)
+        self.assertTrue((inliers == 33).all())
+        np.testing.assert_allclose(fitted_r, np.broadcast_to(rotation, fitted_r.shape),
+                                   atol=1e-8)
+        np.testing.assert_allclose(fitted_t, np.broadcast_to(translation, fitted_t.shape),
+                                   atol=1e-8)
+        frame_projected, frame_positive = cross_project_framewise(
+            source, target, fitted_r, fitted_t, matrices, distortion)
+        for camera in ("camera1", "camera2"):
+            np.testing.assert_allclose(frame_projected[camera], projected[camera], atol=1e-8)
+            np.testing.assert_array_equal(frame_positive[camera], positive[camera])
 
 
 if __name__ == "__main__":

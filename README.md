@@ -353,9 +353,21 @@ rotation change but is not a self-consistent stereo pose. `fitted_t` combines
 the 2D rotation and translation **direction** with one robust translation
 magnitude estimated from the paired 3D skeleton joints. That magnitude is
 still approximate, and makes the result partly dependent on the 3D skeletons.
-All variants use the same body-joint evaluation mask. The output folder
-`outputs/stereo_pose_projection` contains both camera overlay videos for each
-variant, `error_over_time.png` for the fitted translations,
-`error_over_time_fixed_t.png`, `projection_comparison.npz`, and `summary.json`.
-The projection metrics are in-sample because the 3D baseline and translation
-scale fits use the evaluated frames.
+All variants use the same body-joint evaluation mask. The script also fits an
+independent rigid 3D `R,T` by RANSAC in **each** frame, and includes saved
+global ICP, scaled ICP, Gaussian joint-offset, and scaled body-part RANSAC
+results when their frame numbers and body-joint masks match exactly. The
+earlier COCO per-frame translation mode uses a different detector and joint
+set, so it is kept out of this direct pixel-error comparison.
+
+The output folder `outputs/stereo_pose_projection` contains both camera
+overlay videos for the four 2D variants and per-frame 3D RANSAC. The main
+`error_over_time.png` compares 2D stereo and per-frame 3D fits;
+`error_over_time_other_fits.png` compares earlier global fitting methods;
+`error_over_time_fixed_t.png` shows the fixed-translation diagnostic;
+`framewise_pose_variation.png` shows how much the per-frame 3D poses move
+relative to the global 3D pose. `projection_comparison.npz` and
+`summary.json` contain all error arrays and metrics. The projection metrics
+are in-sample because the 3D baseline, per-frame fits and translation scale
+fits use the evaluated frames. Per-frame camera poses are an error-fitting
+diagnostic, not one static camera calibration.

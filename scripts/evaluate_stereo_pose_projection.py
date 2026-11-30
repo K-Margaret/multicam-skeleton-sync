@@ -8,6 +8,7 @@ the 3D joints. All methods use the same paired body-joint evaluation mask.
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import cv2
@@ -19,7 +20,15 @@ import numpy as np
 from estimate_stereo_pose_2d import load_camera_matrices
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+from rigid_registration import fit_rigid_ransac  # noqa: E402
 CAMERAS = ("camera1", "camera2")
+PRIOR_FITS = {
+    "global_3d_icp": "body_only_icp_pnp_no_face/cross_camera_joints_icp.npz",
+    "global_3d_icp_scaled": "body_only_scaled_icp_pnp_no_face/cross_camera_joints_icp.npz",
+    "gaussian_joint_offsets": "body_only_gaussian_pnp_no_face/body_alignment_joints.npz",
+    "body_part_global_ransac_scaled": "body_part_global_ransac_scaled_pnp_no_face/cross_camera_joints.npz",
+}
 BODY_EDGES = [
     (11, 12), (11, 13), (13, 15), (15, 17), (15, 19), (15, 21), (17, 19),
     (12, 14), (14, 16), (16, 18), (16, 20), (16, 22), (18, 20),
@@ -59,6 +68,40 @@ def cross_project(source: np.ndarray, target: np.ndarray,
                   matrices: dict, distortion: dict) -> tuple[dict, dict]:
     camera2_from_1 = source @ rotation.T + translation
     camera1_from_2 = (target - translation) @ rotation
+    projected, positive = {}, {}
+    for camera, xyz in (("camera1", camera1_from_2),
+                        ("camera2", camera2_from_1)):
+        projected[camera], positive[camera] = project_points(
+            xyz, matrices[camera], distortion[camera])
+    return projected, positive
+
+
+def fit_framewise_ransac(source: np.ndarray, target: np.ndarray,
+                         mask: np.ndarray, *, threshold_m: float,
+                         iterations: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fit an independent rigid 3D R,T for each synchronized frame."""
+    rotations = np.full((len(source), 3, 3), np.nan)
+    translations = np.full((len(source), 3), np.nan)
+    inlier_counts = np.zeros(len(source), dtype=int)
+    for frame in range(len(source)):
+        fitted = fit_rigid_ransac(source[frame, mask[frame]],
+                                  target[frame, mask[frame]],
+                                  threshold_m=threshold_m, iterations=iterations,
+                                  seed=frame)
+        rotations[frame] = fitted["rotation"]
+        translations[frame] = fitted["translation"]
+        inlier_counts[frame] = int(fitted["inliers"].sum())
+        if (frame + 1) % 100 == 0 or frame + 1 == len(source):
+            print(f"Fitted per-frame R,T {frame + 1}/{len(source)}", flush=True)
+    return rotations, translations, inlier_counts
+
+
+def cross_project_framewise(source: np.ndarray, target: np.ndarray,
+                            rotations: np.ndarray, translations: np.ndarray,
+                            matrices: dict, distortion: dict) -> tuple[dict, dict]:
+    camera2_from_1 = np.einsum("fji,fki->fkj", rotations, source) + translations[:, None, :]
+    camera1_from_2 = np.einsum("fij,fki->fkj", rotations,
+                                target - translations[:, None, :])
     projected, positive = {}, {}
     for camera, xyz in (("camera1", camera1_from_2),
                         ("camera2", camera2_from_1)):
@@ -176,13 +219,16 @@ def main() -> None:
                         default=ROOT / "outputs/video_camera_calibration")
     parser.add_argument("--out", type=Path,
                         default=ROOT / "outputs/stereo_pose_projection")
+    parser.add_argument("--prior-outputs", type=Path, default=ROOT / "outputs")
     parser.add_argument("--camera2-calibration-width", type=int, default=1214)
     parser.add_argument("--output-width", type=int, default=960)
+    parser.add_argument("--framewise-threshold-m", type=float, default=.15)
+    parser.add_argument("--framewise-ransac-iters", type=int, default=300)
     parser.add_argument("--render", action="store_true",
-                        help="Render both camera overlays for the four 2D pose variants")
+                        help="Render both cameras for the four 2D variants and per-frame 3D R,T")
     args = parser.parse_args()
-    if args.output_width < 2:
-        parser.error("--output-width must be at least 2")
+    if args.output_width < 2 or args.framewise_threshold_m <= 0 or args.framewise_ransac_iters < 1:
+        parser.error("Invalid output width or per-frame RANSAC settings")
     with np.load(args.joints) as data:
         frames = data["frames"].astype(int)
         source, target = data["camera1_xyz"], data["camera2_xyz"]
@@ -214,11 +260,22 @@ def main() -> None:
         scale = fit_translation_scale(source, target, mask, rotation, unit)
         fitted_scales[method] = scale
         poses[f"{method}_R_fitted_t"] = (rotation, scale * unit)
+    framewise_r, framewise_t, framewise_inliers = fit_framewise_ransac(
+        source, target, mask, threshold_m=args.framewise_threshold_m,
+        iterations=args.framewise_ransac_iters)
+    relative_r = framewise_r @ baseline_r.T
+    framewise_rotation_difference_deg = np.degrees(np.arccos(np.clip(
+        (np.trace(relative_r, axis1=1, axis2=2) - 1) / 2, -1, 1)))
+    framewise_translation_difference = np.linalg.norm(framewise_t - baseline_t, axis=1)
     evaluations = {}
     for name, (rotation, translation) in poses.items():
         projected, positive = cross_project(source, target, rotation,
                                             translation, matrices, distortion)
         evaluations[name] = {"projected": projected, "positive": positive}
+    framewise_projected, framewise_positive = cross_project_framewise(
+        source, target, framewise_r, framewise_t, matrices, distortion)
+    evaluations["framewise_3d_ransac"] = {
+        "projected": framewise_projected, "positive": framewise_positive}
     # Score exactly the same paired body observations in every method and view.
     valid = {camera: mask.copy() for camera in CAMERAS}
     for camera in CAMERAS:
@@ -237,37 +294,86 @@ def main() -> None:
                 evaluation["projected"][camera][valid[camera]]
                 - observed[camera][valid[camera]], axis=1)
             errors[name][camera] = value
-    results = {name: summarize(errors[name], valid) for name in poses}
+    # Saved earlier methods use the same frame and body-joint mask. Check this
+    # explicitly before adding their error curves to a common comparison.
+    prior_paths = {}
+    for name, relative_path in PRIOR_FITS.items():
+        path = args.prior_outputs / relative_path
+        if not path.exists():
+            print(f"Skipping unavailable prior fit: {path}", flush=True)
+            continue
+        with np.load(path) as data:
+            if not np.array_equal(data["frames"].astype(int), frames):
+                raise ValueError(f"Prior fit frame numbers differ: {path}")
+            prior_errors = {camera: data[f"{camera}_error_px"].copy()
+                            for camera in CAMERAS}
+        for camera in CAMERAS:
+            if prior_errors[camera].shape != mask.shape:
+                raise ValueError(f"Prior fit joint shape differs: {path}")
+            if not np.array_equal(np.isfinite(prior_errors[camera]), mask):
+                raise ValueError(f"Prior fit body-joint mask differs: {path}, {camera}")
+            prior_errors[camera][~valid[camera]] = np.nan
+        errors[name] = prior_errors
+        prior_paths[name] = str(path)
+    results = {name: summarize(method_errors, valid)
+               for name, method_errors in errors.items()}
     summary = {"method": "cross projection of independent 3D skeletons with 2D stereo rotations",
                "frames": int(len(frames)), "same_body_joint_mask_for_all_methods": True,
                "joint_observations_per_camera": {camera: int(valid[camera].sum())
                                                  for camera in CAMERAS},
                "fitted_translation_scales_3d_units": fitted_scales,
+               "framewise_3d_ransac": {
+                   "threshold_m": args.framewise_threshold_m,
+                   "iterations_per_frame": args.framewise_ransac_iters,
+                   "mean_inliers_per_frame": float(np.mean(framewise_inliers)),
+                   "min_inliers_per_frame": int(np.min(framewise_inliers)),
+                   "rotation_difference_from_global_median_deg": float(np.median(framewise_rotation_difference_deg)),
+                   "rotation_difference_from_global_p90_deg": float(np.percentile(framewise_rotation_difference_deg, 90)),
+                   "translation_difference_from_global_median_3d_units": float(np.median(framewise_translation_difference))},
+               "prior_fit_files": prior_paths,
                "poses": {name: {"R_12": rotation.tolist(),
                                 "t_12_3d_units_approx": translation.tolist()}
                          for name, (rotation, translation) in poses.items()},
                "errors": results,
-               "interpretation": "fixed_t uses the old 3D translation to isolate the new R. fitted_t uses the 2D translation direction, with its magnitude robustly estimated from all 3D skeleton correspondences; it is not an independent metric stereo baseline. Errors use MediaPipe 2D joints and the same paired body joints for every method. The 3D baseline and translation scale fits use these frames, so scores are in-sample."}
+               "interpretation": "fixed_t uses the old 3D translation to isolate the new R. fitted_t uses the 2D translation direction, with its magnitude robustly estimated from all 3D skeleton correspondences; it is not an independent metric stereo baseline. framewise_3d_ransac fits an independent 3D R,T per frame and is an in-sample, high-flexibility reference. All methods use the same paired MediaPipe body-joint observations. The 3D baseline, per-frame fits and translation scale fits use these frames, so scores are in-sample."}
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     arrays = {"frames": frames, "evaluation_mask_camera1": valid["camera1"],
-              "evaluation_mask_camera2": valid["camera2"]}
+              "evaluation_mask_camera2": valid["camera2"],
+              "framewise_3d_ransac_R_12": framewise_r,
+              "framewise_3d_ransac_t_12": framewise_t,
+              "framewise_3d_ransac_inlier_counts": framewise_inliers,
+              "framewise_rotation_difference_from_global_deg": framewise_rotation_difference_deg,
+              "framewise_translation_difference_from_global_3d_units": framewise_translation_difference}
     for name, (rotation, translation) in poses.items():
         arrays[f"{name}_R_12"] = rotation
         arrays[f"{name}_t_12"] = translation
         for camera in CAMERAS:
             arrays[f"{name}_{camera}_projected"] = evaluations[name]["projected"][camera]
             arrays[f"{name}_{camera}_error_px"] = errors[name][camera]
+    for camera in CAMERAS:
+        arrays[f"framewise_3d_ransac_{camera}_projected"] = framewise_projected[camera]
+        arrays[f"framewise_3d_ransac_{camera}_error_px"] = errors["framewise_3d_ransac"][camera]
+    for name in prior_paths:
+        for camera in CAMERAS:
+            arrays[f"{name}_{camera}_error_px"] = errors[name][camera]
     np.savez_compressed(args.out / "projection_comparison.npz", **arrays)
     plot_groups = {
-        "error_over_time.png": ("3D baseline and 2D poses with fitted translation scale",
-                                ["baseline_3d", "joints_R_fitted_t", "features_R_fitted_t"]),
+        "error_over_time.png": ("Global 2D stereo poses versus per-frame 3D R,T",
+                                ["baseline_3d", "joints_R_fitted_t",
+                                 "features_R_fitted_t", "framewise_3d_ransac"]),
         "error_over_time_fixed_t.png": ("New 2D rotations with the old 3D translation held fixed",
                                         ["baseline_3d", "joints_R_fixed_t", "features_R_fixed_t"]),
+        "error_over_time_other_fits.png": (
+            "2D stereo pose versus earlier 3D fitting methods",
+            ["baseline_3d", "features_R_fitted_t", *prior_paths]),
     }
     colors = {"baseline_3d": "#374151", "joints_R_fixed_t": "#2563eb",
               "features_R_fixed_t": "#ea580c", "joints_R_fitted_t": "#2563eb",
-              "features_R_fitted_t": "#ea580c"}
+              "features_R_fitted_t": "#ea580c", "framewise_3d_ransac": "#7c3aed",
+              "global_3d_icp": "#059669", "global_3d_icp_scaled": "#0d9488",
+              "gaussian_joint_offsets": "#db2777",
+              "body_part_global_ransac_scaled": "#d97706"}
     for filename, (title, names) in plot_groups.items():
         fig, axes = plt.subplots(2, 1, figsize=(13, 7), sharex=True, sharey=True)
         for axis, camera in zip(axes, CAMERAS):
@@ -276,16 +382,29 @@ def main() -> None:
                           label=name, color=colors[name], linewidth=1.1)
             axis.set_ylabel(f"{camera} body RMS (px)")
             axis.grid(alpha=.3)
-            axis.legend(fontsize=9)
+            axis.legend(fontsize=8, ncol=2)
         axes[-1].set_xlabel("Time (s)")
         fig.suptitle(title)
         fig.tight_layout()
         fig.savefig(args.out / filename, dpi=160)
         plt.close(fig)
+    fig, axes = plt.subplots(2, 1, figsize=(12, 6), sharex=True)
+    axes[0].plot(frames / fps, framewise_rotation_difference_deg, color="#7c3aed")
+    axes[0].set_ylabel("Rotation difference (deg)")
+    axes[1].plot(frames / fps, framewise_translation_difference, color="#0d9488")
+    axes[1].set_ylabel("Translation difference\n(3D pose units)")
+    axes[1].set_xlabel("Time (s)")
+    for axis in axes:
+        axis.grid(alpha=.3)
+    fig.suptitle("Per-frame 3D R,T variation relative to one global 3D pose")
+    fig.tight_layout()
+    fig.savefig(args.out / "framewise_pose_variation.png", dpi=160)
+    plt.close(fig)
     print(json.dumps({name: {camera: round(results[name][camera]["rms_px"], 3)
                              for camera in CAMERAS} for name in results}, indent=2), flush=True)
     if args.render:
-        selected_methods = [name for name in poses if name != "baseline_3d"]
+        selected_methods = ([name for name in poses if name != "baseline_3d"]
+                            + ["framewise_3d_ransac"])
         render_videos(args.recordings, args.out, frames, fps, observed,
                       evaluations, valid, args.output_width, selected_methods)
     print(f"Saved cross-projection comparison in {args.out}", flush=True)
