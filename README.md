@@ -339,3 +339,23 @@ determine translation **direction**. Neither result supplies a metric camera
 baseline without an external physical scale. High epipolar error on some
 body poses can reflect noisy joint detections, imperfect intrinsics, or
 timing differences.
+
+To cross-project both independent 3D skeletons with the new 2D-derived
+rotations and measure their 2D joint errors over all 765 paired frames:
+
+```bash
+python scripts/evaluate_stereo_pose_projection.py --render
+```
+
+The original 3D R/T is the baseline. For each 2D method, `fixed_t` substitutes
+its rotation while retaining the original 3D translation; this isolates the
+rotation change but is not a self-consistent stereo pose. `fitted_t` combines
+the 2D rotation and translation **direction** with one robust translation
+magnitude estimated from the paired 3D skeleton joints. That magnitude is
+still approximate, and makes the result partly dependent on the 3D skeletons.
+All variants use the same body-joint evaluation mask. The output folder
+`outputs/stereo_pose_projection` contains both camera overlay videos for each
+variant, `error_over_time.png` for the fitted translations,
+`error_over_time_fixed_t.png`, `projection_comparison.npz`, and `summary.json`.
+The projection metrics are in-sample because the 3D baseline and translation
+scale fits use the evaluated frames.
