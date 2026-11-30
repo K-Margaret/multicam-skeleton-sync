@@ -309,3 +309,33 @@ held-out frame, then reports an all-frame refit. The root output folder has
 both cross-projection MP4s and an error-over-time plot. Face joints are
 excluded from PnP and this registration. Per-frame scale normalization is
 diagnostic and changes the geometric meaning of the fitted transform.
+
+### Stereo pose directly from 2D correspondences
+
+`scripts/estimate_stereo_pose_2d.py` estimates two independent camera1-to-camera2
+poses from the recordings and the existing camera intrinsics:
+
+```bash
+python scripts/estimate_stereo_pose_2d.py
+```
+
+The **joints** route pairs MediaPipe body landmark numbers 11–32 in both
+views on all synchronized frames (face points are excluded). The **features**
+route samples the videos every 24 frames, detects SIFT keypoints, matches
+descriptors with two nearest neighbors in both directions, applies a 0.75
+distance-ratio test, and keeps mutual matches. Each route undistorts its 2D
+points using the calibrated `K` and distortion coefficients, fits one
+essential matrix with RANSAC across the pooled matches, and recovers one
+`R_12` and unit-length `t_12` with cheirality. The camera-2 centered-crop
+principal-point correction is applied to its full-width recording.
+
+Outputs are in `outputs/stereo_pose_2d`: separate `.npy` matrices, an `.npz`
+with both fits and residuals, `summary.json` comparing their rotations and
+translation directions to the independent-3D Procrustes estimate, an
+epipolar-error plot, and a feature-match preview. Every fifth frame is held
+out when measuring 2D epipolar error before the final all-frame refit.
+Unlike a checkerboard with known 3D geometry, unconstrained 2D matches only
+determine translation **direction**. Neither result supplies a metric camera
+baseline without an external physical scale. High epipolar error on some
+body poses can reflect noisy joint detections, imperfect intrinsics, or
+timing differences.
