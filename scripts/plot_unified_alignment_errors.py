@@ -1,6 +1,7 @@
 """Compare saved stereo and independent-3D body-joint pixel errors."""
 
 import argparse
+import csv
 import json
 from pathlib import Path
 
@@ -65,6 +66,105 @@ def plot_errors(axis, time_s: np.ndarray, errors: np.ndarray, label: str,
     return overall
 
 
+def mask_intervals(mask: np.ndarray) -> list[tuple[int, int]]:
+    edges = np.diff(np.r_[False, mask, False].astype(int))
+    return list(zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)))
+
+
+def detect_depth_motion(stereo_path: Path, fps: float,
+                        sigma_s: float = 0.25,
+                        min_axial_body_lengths_s: float = 0.25,
+                        min_joints: int = 3,
+                        max_gap_s: float = 0.20,
+                        min_duration_s: float = 0.33) -> dict:
+    """Mark coordinated body motion toward/away from each camera's optical axis."""
+    with np.load(stereo_path) as data:
+        positions = {camera: data[f"{camera}_xyz"][:, 5:17].copy()
+                     for camera in CAMERAS}
+        valid = data["valid"][:, 5:17].copy()
+    sigma_frames = sigma_s * fps
+    radius = int(np.ceil(4 * sigma_frames))
+    offsets = np.arange(-radius, radius + 1)
+    kernel = np.exp(-0.5 * (offsets / sigma_frames) ** 2)
+    kernel /= kernel.sum()
+    results = {}
+    for camera in CAMERAS:
+        xyz = positions[camera]
+        shoulders = np.nanmean(xyz[:, [0, 1]], axis=1)
+        hips = np.nanmean(xyz[:, [6, 7]], axis=1)
+        torso_length = float(np.nanmedian(np.linalg.norm(shoulders - hips, axis=1)))
+        if not np.isfinite(torso_length) or torso_length <= 0:
+            raise ValueError(f"Cannot estimate torso length for {camera}")
+        smoothed = np.full_like(xyz, np.nan)
+        for joint in range(xyz.shape[1]):
+            for coordinate in range(3):
+                values = xyz[:, joint, coordinate]
+                observed = valid[:, joint] & np.isfinite(values)
+                if observed.sum() < 2:
+                    continue
+                filled = np.interp(np.arange(len(values)),
+                                   np.flatnonzero(observed), values[observed])
+                smoothed[:, joint, coordinate] = np.convolve(
+                    np.pad(filled, (radius, radius), mode="edge"),
+                    kernel, mode="valid")
+        velocity = np.gradient(smoothed, 1 / fps, axis=0)
+        axial = np.abs(velocity[:, :, 2])
+        transverse = np.linalg.norm(velocity[:, :, :2], axis=2)
+        moving_joint = (valid & (axial >= min_axial_body_lengths_s * torso_length)
+                        & (axial >= transverse))
+        raw = moving_joint.sum(axis=1) >= min_joints
+        spans = mask_intervals(raw)
+        merged = []
+        max_gap_frames = round(max_gap_s * fps)
+        for start, stop in spans:
+            if merged and start - merged[-1][1] <= max_gap_frames:
+                merged[-1] = (merged[-1][0], stop)
+            else:
+                merged.append((start, stop))
+        minimum_frames = int(np.ceil(min_duration_s * fps))
+        kept = [(start, stop) for start, stop in merged
+                if stop - start >= minimum_frames]
+        mask = np.zeros(len(xyz), dtype=bool)
+        for start, stop in kept:
+            mask[start:stop] = True
+        results[camera] = {
+            "mask": mask,
+            "intervals": kept,
+            "torso_length_placeholder_m": torso_length,
+            "axial_speed_threshold_placeholder_m_s": min_axial_body_lengths_s * torso_length,
+        }
+    results["settings"] = {
+        "source": str(stereo_path),
+        "definition": "At least 3 COCO body joints move along camera Z at >=0.25 torso lengths/s with |Z velocity| >= XY velocity; smooth 0.25 s, join gaps <=0.20 s, keep intervals >=0.33 s",
+        "sigma_s": sigma_s,
+        "min_axial_body_lengths_s": min_axial_body_lengths_s,
+        "min_joints": min_joints,
+        "max_gap_s": max_gap_s,
+        "min_duration_s": min_duration_s,
+    }
+    return results
+
+
+def split_rms(errors: np.ndarray, depth_mask: np.ndarray) -> dict:
+    result = {}
+    for key, frame_mask in (("depth_motion", depth_mask),
+                            ("other_frames", ~depth_mask)):
+        selected = errors[frame_mask]
+        finite = selected[np.isfinite(selected)]
+        result[key] = {
+            "frames": int(frame_mask.sum()),
+            "joint_observations": int(len(finite)),
+            "rms_px": float(np.sqrt(np.mean(finite ** 2))) if len(finite) else None,
+        }
+    return result
+
+
+def shade_intervals(axis, intervals: list[tuple[int, int]], fps: float) -> None:
+    for index, (start, stop) in enumerate(intervals):
+        axis.axvspan(start / fps, stop / fps, color="#a855f7", alpha=0.14,
+                     label="Depth motion" if index == 0 else None, zorder=0)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--outputs", type=Path, default=PROJECT / "outputs")
@@ -106,6 +206,8 @@ def main() -> None:
 
     stereo_available = all((args.stereo / relative_path).exists()
                            for _, relative_path, _ in STEREO_METHODS)
+    depth_motion = (detect_depth_motion(args.stereo / "all_frames_joints.npz", fps)
+                    if stereo_available else None)
     offset = 1 if stereo_available else 0
     time_s = reference_frames / fps
     fig, axes = plt.subplots(2 + offset, 2, figsize=(16, 9 + 4 * offset),
@@ -114,7 +216,21 @@ def main() -> None:
                "error_definition": "RMS 2D pixel distance to detected body joints; stereo uses 12 COCO joints, independent 3D uses 22 MediaPipe joints",
                "groups": {}}
     if stereo_available:
+        summary["depth_motion"] = {"settings": depth_motion["settings"]}
+        for camera in CAMERAS:
+            motion = depth_motion[camera]
+            summary["depth_motion"][camera] = {
+                "frames": int(motion["mask"].sum()),
+                "fraction_of_frames": float(motion["mask"].mean()),
+                "torso_length_placeholder_m": motion["torso_length_placeholder_m"],
+                "axial_speed_threshold_placeholder_m_s": motion["axial_speed_threshold_placeholder_m_s"],
+                "intervals": [{"first_frame": int(start), "last_frame": int(stop - 1),
+                               "start_s": start / fps, "end_s": stop / fps}
+                              for start, stop in motion["intervals"]],
+            }
         summary["stereo_triangulation"] = {}
+        for col, camera in enumerate(CAMERAS):
+            shade_intervals(axes[0, col], depth_motion[camera]["intervals"], fps)
         stereo_masks = None
         for label, relative_path, color in STEREO_METHODS:
             path = args.stereo / relative_path
@@ -136,6 +252,10 @@ def main() -> None:
                 "file": str(path), "rms_px": camera_rms,
                 "combined_rms_px": float(np.sqrt(np.mean(
                     [camera_rms[camera] ** 2 for camera in CAMERAS]))),
+                "error_by_depth_motion": {
+                    camera: split_rms(run["errors"][camera], depth_motion[camera]["mask"])
+                    for camera in CAMERAS
+                },
             }
         for col, camera in enumerate(CAMERAS):
             axis = axes[0, col]
@@ -145,6 +265,10 @@ def main() -> None:
             axis.legend(loc="upper right", fontsize=8, framealpha=0.9)
     for col, (group_name, methods) in enumerate(groups):
         summary["groups"][group_name] = {}
+        if depth_motion is not None:
+            for row, camera in enumerate(CAMERAS):
+                shade_intervals(axes[row + offset, col],
+                                depth_motion[camera]["intervals"], fps)
         for label, relative_path, _ in methods:
             run, color, _ = loaded[(group_name, label)]
             camera_rms = {}
@@ -159,6 +283,11 @@ def main() -> None:
                 "combined_rms_px": float(np.sqrt(np.mean(
                     [camera_rms[camera] ** 2 for camera in CAMERAS]))),
             }
+            if depth_motion is not None:
+                summary["groups"][group_name][label]["error_by_depth_motion"] = {
+                    camera: split_rms(run["errors"][camera], depth_motion[camera]["mask"])
+                    for camera in CAMERAS
+                }
         for row, camera in enumerate(CAMERAS):
             axis = axes[row + offset, col]
             axis.set_title(f"{camera} • {group_name}", fontsize=12)
@@ -167,9 +296,10 @@ def main() -> None:
             axis.legend(loc="upper right", fontsize=8, framealpha=0.9)
         axes[1 + offset, col].set_xlabel("Time (s)")
 
-    fig.suptitle("Cross-camera alignment error across 765 paired frames", fontsize=16)
+    fig.suptitle(f"Cross-camera alignment error across {len(reference_frames)} paired frames",
+                 fontsize=16)
     fig.text(0.5, 0.015,
-             "Compare within each row: stereo uses COCO body joints; independent 3D uses MediaPipe body joints. PnP columns differ by face inclusion.",
+             "Purple bands: optical-axis body motion. Stereo uses COCO joints; independent 3D uses MediaPipe joints. Compare methods within each family.",
              ha="center", fontsize=10)
     fig.tight_layout(rect=(0, 0.035, 1, 0.96))
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -177,6 +307,34 @@ def main() -> None:
     plt.close(fig)
     summary_path = args.out.with_name("unified_alignment_error_summary.json")
     summary_path.write_text(json.dumps(summary, indent=2) + "\n")
+    if depth_motion is not None:
+        table_path = args.out.with_name("unified_depth_motion_error_table.csv")
+        with table_path.open("w", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(("family", "method", "camera", "all_rms_px",
+                             "depth_motion_rms_px", "other_frames_rms_px",
+                             "depth_motion_frames", "other_frames",
+                             "depth_motion_joint_observations",
+                             "other_joint_observations"))
+            families = (("stereo_triangulation", summary["stereo_triangulation"]),
+                        *summary["groups"].items())
+            for family, methods in families:
+                for method, result in methods.items():
+                    for camera in CAMERAS:
+                        depth = result["error_by_depth_motion"][camera]["depth_motion"]
+                        other = result["error_by_depth_motion"][camera]["other_frames"]
+                        writer.writerow((family, method, camera,
+                                         result["rms_px"][camera],
+                                         depth["rms_px"], other["rms_px"],
+                                         depth["frames"], other["frames"],
+                                         depth["joint_observations"],
+                                         other["joint_observations"]))
+        mask_path = args.out.with_name("unified_depth_motion_masks.npz")
+        np.savez_compressed(mask_path, frames=reference_frames,
+                            camera1_depth_motion=depth_motion["camera1"]["mask"],
+                            camera2_depth_motion=depth_motion["camera2"]["mask"])
+        print(f"Saved {table_path}")
+        print(f"Saved {mask_path}")
     print(f"Saved {args.out}")
     print(f"Saved {summary_path}")
 

@@ -218,3 +218,16 @@ errors, run `python scripts/plot_unified_alignment_errors.py`. It creates
 includes a separate stereo-triangulation row. COCO and MediaPipe use different
 body joints, so compare within a row. The script checks that variants within
 each family have matching frames and valid-joint masks.
+
+Purple bands show camera-specific depth motion inferred from the earlier
+triangulated 3D body joints. The detector smooths each joint over 0.25 s and
+marks a frame when at least three visible body joints move along camera Z at
+0.25 torso lengths/s or faster and their Z speed exceeds their XY speed. It
+joins gaps up to 0.20 s and keeps intervals at least 0.33 s long. These
+thresholds use torso-relative speed because the checkerboard square size is
+still a placeholder. The summary JSON lists frame intervals and separate
+RMS errors for depth-motion and other frames; the same values are tabulated
+in `outputs/unified_depth_motion_error_table.csv`, and exact frame masks are
+saved in `outputs/unified_depth_motion_masks.npz`. The motion labels come from
+stereo triangulation, so they are estimates rather than independent ground
+truth.
