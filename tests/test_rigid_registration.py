@@ -7,7 +7,10 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from rigid_registration import fit_rigid, fit_rigid_icp, fit_rigid_ransac
+from rigid_registration import (
+    fit_rigid, fit_rigid_icp, fit_rigid_ransac,
+    normalize_skeleton_scale_per_frame,
+)
 
 
 class RigidRegistrationTests(unittest.TestCase):
@@ -60,6 +63,21 @@ class RigidRegistrationTests(unittest.TestCase):
         np.testing.assert_allclose(result["rotation"], rotation, atol=0.005)
         np.testing.assert_allclose(result["translation"], translation, atol=0.005)
         self.assertGreater(result["history"][-1]["used_pairs"], 100)
+
+    def test_per_frame_scale_matches_body_size_and_preserves_center(self):
+        rng = np.random.default_rng(31)
+        source = rng.normal(size=(3, 15, 3))
+        actual_scales = np.array([0.8, 1.1, 1.3])
+        target = source * actual_scales[:, None, None] + np.array([2.0, -1.0, 0.5])
+        mask = np.ones((3, 15), dtype=bool)
+        result = normalize_skeleton_scale_per_frame(source, target, mask)
+        np.testing.assert_allclose(result["scales"], actual_scales, atol=1e-12)
+        np.testing.assert_allclose(result["normalized"].mean(axis=1),
+                                   source.mean(axis=1), atol=1e-12)
+        normalized_size = np.sqrt(np.mean(np.sum(
+            (result["normalized"] - result["normalized"].mean(axis=1)[:, None]) ** 2,
+            axis=2), axis=1))
+        np.testing.assert_allclose(normalized_size, result["target_sizes"], atol=1e-12)
 
 
 if __name__ == "__main__":

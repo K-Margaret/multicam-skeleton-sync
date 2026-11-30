@@ -138,3 +138,22 @@ important. Nearby or symmetric joints can still be matched incorrectly.
 The output contains both ICP cross-projection MP4s, updated joint arrays,
 `summary.json` comparing RANSAC and ICP errors, and `error_over_time.png`.
 The saved 3D arrays are reused, so this step does not rerun MediaPipe.
+
+To match the two skeletons' **body size separately in each frame**, run:
+
+```bash
+python scripts/project_independent_skeletons_icp.py \
+  --per-frame-scale \
+  --compare-to-icp outputs/independent_3d_icp/cross_camera_joints_icp.npz \
+  --out outputs/independent_3d_icp_per_frame_scale
+```
+
+This defines body size as the centered RMS distance of corresponding visible
+body joints (indices 11–32). It scales camera 1's 3D skeleton about its body
+center so that its size equals camera 2's in that frame, then refits RANSAC and
+ICP. The inverse scaling is applied when projecting camera 2 back onto camera
+1. The summary reports the mean and spread of the framewise scale factors; the
+NPZ stores every factor and normalized 3D skeleton. With `--compare-to-icp`,
+the error plot includes RANSAC, unscaled ICP, and scaled ICP. Matching this
+size statistic exactly does not guarantee lower reprojection error because
+the independent 3D skeleton shapes can differ.

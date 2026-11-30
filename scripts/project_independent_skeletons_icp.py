@@ -19,7 +19,9 @@ import numpy as np
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT / "src"))
-from rigid_registration import fit_rigid_icp  # noqa: E402
+from rigid_registration import (  # noqa: E402
+    fit_rigid_icp, fit_rigid_ransac, normalize_skeleton_scale_per_frame,
+)
 from project_independent_skeletons import (  # noqa: E402
     draw_overlay, load_intrinsics, overlay_size, project, video_info,
 )
@@ -29,7 +31,7 @@ CAMERAS = ("camera1", "camera2")
 
 def render_videos(recordings: Path, out: Path, frames: np.ndarray, fps: float,
                   sizes: dict, observed: dict, projected: dict, valid: dict,
-                  output_width: int) -> None:
+                  output_width: int, method_label: str = "ICP") -> None:
     """Decode both sources in order, avoiding a costly seek on every frame."""
     captures = {camera: cv2.VideoCapture(str(recordings / f"{camera}.mov"))
                 for camera in CAMERAS}
@@ -59,7 +61,7 @@ def render_videos(recordings: Path, out: Path, frames: np.ndarray, fps: float,
                     raise RuntimeError(f"Cannot retrieve {camera} frame {frame_number}")
                 overlay = draw_overlay(
                     image, observed[camera][index], projected[camera][index],
-                    valid[camera][index], f"{camera} | ICP frame {frame_number}",
+                    valid[camera][index], f"{camera} | {method_label} frame {frame_number}",
                     output_width,
                 )
                 writers[camera].write(overlay)
@@ -80,12 +82,16 @@ def frame_rms(errors: np.ndarray) -> np.ndarray:
 
 
 def save_error_plot(out: Path, frames: np.ndarray, fps: float,
-                    baseline: dict, icp: dict) -> None:
+                    baseline: dict, icp: dict, icp_label: str = "ICP",
+                    comparison: dict | None = None) -> None:
     time_s = frames / fps
     fig, axes = plt.subplots(2, 1, figsize=(11, 7), sharex=True)
     for axis, camera in zip(axes, CAMERAS):
         axis.plot(time_s, frame_rms(baseline[camera]), label="RANSAC", linewidth=1.2)
-        axis.plot(time_s, frame_rms(icp[camera]), label="ICP", linewidth=1.2)
+        if comparison is not None:
+            axis.plot(time_s, frame_rms(comparison[camera]),
+                      label="ICP without scale", linewidth=1.2)
+        axis.plot(time_s, frame_rms(icp[camera]), label=icp_label, linewidth=1.2)
         axis.set_ylabel(f"{camera} RMS (px)")
         axis.grid(alpha=0.3)
         axis.legend()
@@ -110,6 +116,15 @@ def main() -> None:
     parser.add_argument("--trim-fraction", type=float, default=0.9)
     parser.add_argument("--icp-iters", type=int, default=50)
     parser.add_argument("--include-face-in-fit", action="store_true")
+    parser.add_argument("--per-frame-scale", action="store_true",
+                        help="Scale camera 1's 3D body skeleton about its center in each frame "
+                             "to match camera 2's centered RMS body size")
+    parser.add_argument("--ransac-threshold-m", type=float, default=0.15,
+                        help="RANSAC threshold when refitting the scaled initial transform")
+    parser.add_argument("--ransac-iters", type=int, default=2000,
+                        help="RANSAC iterations when refitting the scaled initial transform")
+    parser.add_argument("--compare-to-icp", type=Path,
+                        help="Prior unscaled ICP joint NPZ for a three-way error comparison")
     args = parser.parse_args()
     if args.output_width < 2:
         parser.error("--output-width must be at least 2")
@@ -122,12 +137,46 @@ def main() -> None:
         baseline_valid = {camera: data[f"{camera}_valid"].copy() for camera in CAMERAS}
         fit_mask = (baseline_valid["camera1"] & baseline_valid["camera2"]
                     if args.include_face_in_fit else data["fit_mask"].copy())
-        initial_rotation = data["R_12"].copy()
-        initial_translation = data["t_12"].copy()
+        unscaled_rotation = data["R_12"].copy()
+        unscaled_translation = data["t_12"].copy()
     if len(frames) == 0 or np.any(np.diff(frames) <= 0):
         raise ValueError("Input frame indices must be nonempty and strictly increasing")
     if fit_mask.sum() < 6:
         raise ValueError("Fewer than six valid 3D joints for ICP")
+    comparison_error = None
+    if args.compare_to_icp is not None:
+        with np.load(args.compare_to_icp) as prior:
+            if not np.array_equal(frames, prior["frames"]):
+                raise ValueError("Comparison ICP must contain the same frame indices")
+            comparison_error = {
+                camera: prior[f"{camera}_error_px"].copy() for camera in CAMERAS
+            }
+
+    scales = np.ones(len(frames))
+    centers = np.zeros((len(frames), 3))
+    source_sizes = np.full(len(frames), np.nan)
+    target_sizes = np.full(len(frames), np.nan)
+    normalized_source = xyz["camera1"].copy()
+    initial_rotation, initial_translation = unscaled_rotation, unscaled_translation
+    if args.per_frame_scale:
+        body_mask = fit_mask.copy()
+        body_mask[:, :11] = False
+        scale_fit = normalize_skeleton_scale_per_frame(
+            xyz["camera1"], xyz["camera2"], body_mask,
+        )
+        normalized_source = scale_fit["normalized"]
+        scales = scale_fit["scales"]
+        centers = scale_fit["centers"]
+        source_sizes = scale_fit["source_sizes"]
+        target_sizes = scale_fit["target_sizes"]
+        initial_fit = fit_rigid_ransac(
+            normalized_source[fit_mask], xyz["camera2"][fit_mask],
+            threshold_m=args.ransac_threshold_m, iterations=args.ransac_iters,
+        )
+        initial_rotation = initial_fit["rotation"]
+        initial_translation = initial_fit["translation"]
+        print(f"Per-frame camera1->camera2 body scale: mean={np.mean(scales):.5f}, "
+              f"median={np.median(scales):.5f}, range={scales.min():.5f}..{scales.max():.5f}")
 
     info = {camera: video_info(args.recordings / f"{camera}.mov") for camera in CAMERAS}
     sizes = {camera: info[camera][1:] for camera in CAMERAS}
@@ -136,7 +185,7 @@ def main() -> None:
                                            sizes["camera2"][0])
     print(f"ICP on {len(frames)} paired frames and {int(fit_mask.sum())} eligible body joints")
     fit = fit_rigid_icp(
-        xyz["camera1"], xyz["camera2"], fit_mask, fit_mask,
+        normalized_source, xyz["camera2"], fit_mask, fit_mask,
         initial_rotation=initial_rotation, initial_translation=initial_translation,
         max_distance_m=args.max_distance_m, trim_fraction=args.trim_fraction,
         max_iterations=args.icp_iters,
@@ -147,8 +196,11 @@ def main() -> None:
     error = {camera: np.full(common.shape, np.nan) for camera in CAMERAS}
     valid = {camera: np.zeros(common.shape, dtype=bool) for camera in CAMERAS}
     for index in range(len(frames)):
-        camera2_from_1 = xyz["camera1"][index] @ rotation.T + translation
-        camera1_from_2 = (xyz["camera2"][index] - translation) @ rotation
+        camera2_from_1 = normalized_source[index] @ rotation.T + translation
+        camera1_from_2_normalized = (xyz["camera2"][index] - translation) @ rotation
+        camera1_from_2 = centers[index] + (
+            camera1_from_2_normalized - centers[index]
+        ) / scales[index]
         for camera, transformed in (("camera1", camera1_from_2),
                                     ("camera2", camera2_from_1)):
             projected[camera][index] = project(transformed, matrices[camera],
@@ -163,11 +215,31 @@ def main() -> None:
         return float(np.sqrt(np.mean(finite ** 2))) if len(finite) else None
 
     initial_residual = np.linalg.norm(
-        xyz["camera1"] @ initial_rotation.T + initial_translation - xyz["camera2"], axis=2)
+        normalized_source @ initial_rotation.T + initial_translation - xyz["camera2"], axis=2)
     icp_residual = np.linalg.norm(
-        xyz["camera1"] @ rotation.T + translation - xyz["camera2"], axis=2)
+        normalized_source @ rotation.T + translation - xyz["camera2"], axis=2)
+    scale_summary = None
+    if args.per_frame_scale:
+        normalized_sizes = source_sizes * scales
+        scale_summary = {
+            "reference_camera": "camera2",
+            "size_definition": "centered RMS distance of corresponding visible body joints (11-32)",
+            "camera1_to_camera2_scale_mean": float(np.mean(scales)),
+            "camera1_to_camera2_scale_median": float(np.median(scales)),
+            "camera1_to_camera2_scale_std": float(np.std(scales, ddof=1)),
+            "mean_signed_size_difference_percent": float(100 * np.mean(scales - 1)),
+            "mean_absolute_size_difference_percent": float(100 * np.mean(np.abs(scales - 1))),
+            "scale_min": float(scales.min()),
+            "scale_max": float(scales.max()),
+            "max_relative_size_difference_after_normalization": float(
+                np.max(np.abs(normalized_sizes - target_sizes) / target_sizes)
+            ),
+        }
     summary = {
-        "method": "frame-local mutual-nearest-neighbor trimmed ICP, initialized by labeled-joint RANSAC",
+        "method": ("per-frame centered RMS body-size normalization; frame-local mutual-nearest-neighbor "
+                   "trimmed ICP initialized by refitted labeled-joint RANSAC"
+                   if args.per_frame_scale else
+                   "frame-local mutual-nearest-neighbor trimmed ICP, initialized by labeled-joint RANSAC"),
         "frames_paired": int(len(frames)),
         "icp_iterations": len(fit["history"]),
         "icp_candidate_pairs_final": fit["history"][-1]["candidate_pairs"],
@@ -175,12 +247,15 @@ def main() -> None:
         "icp_match_rms_m_final": fit["history"][-1]["rms_m"],
         "max_distance_m": args.max_distance_m,
         "trim_fraction": args.trim_fraction,
+        "scale_normalization": scale_summary,
         "labeled_3d_rms_m": {
             "ransac": rms(initial_residual[fit_mask]),
             "icp": rms(icp_residual[fit_mask]),
         },
         "cross_reprojection_rms_px": {
-            camera: {"ransac": rms(baseline_error[camera]), "icp": rms(error[camera])}
+            camera: {"ransac": rms(baseline_error[camera]), "icp": rms(error[camera]),
+                     **({"icp_without_scale": rms(comparison_error[camera])}
+                        if comparison_error is not None else {})}
             for camera in CAMERAS
         },
         "cross_reprojection_observations": {
@@ -191,12 +266,14 @@ def main() -> None:
         "icp_history": fit["history"],
         "limitations": "ICP finds unlabeled nearest neighbors only within each synchronized frame. "
                        "Nearby or symmetric joints can be mismatched; the RANSAC start uses labeled "
-                       "joints. MediaPipe 3D scale and per-camera PnP are approximate.",
+                       "joints. Per-frame size normalization is a diagnostic correction, "
+                       "not a physical camera scale calibration. MediaPipe 3D and PnP are approximate.",
     }
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     np.savez_compressed(args.out / "cross_camera_joints_icp.npz",
                         frames=frames, camera1_xyz=xyz["camera1"],
+                        camera1_xyz_normalized=normalized_source,
                         camera2_xyz=xyz["camera2"],
                         camera1_uv=observed["camera1"],
                         camera2_uv=observed["camera2"],
@@ -208,11 +285,19 @@ def main() -> None:
                         camera2_valid=valid["camera2"],
                         fit_mask=fit_mask, R_12=rotation, t_12=translation,
                         R_12_ransac=initial_rotation, t_12_ransac=initial_translation,
+                        R_12_unscaled_ransac=unscaled_rotation,
+                        t_12_unscaled_ransac=unscaled_translation,
+                        scale_factors_camera1_to_camera2=scales,
+                        camera1_body_centers=centers,
+                        camera1_body_size_before=source_sizes,
+                        camera2_body_size=target_sizes,
                         icp_match_rms_m=np.array([item["rms_m"] for item in fit["history"]]))
-    save_error_plot(args.out, frames, info["camera1"][0], baseline_error, error)
+    label = "ICP + per-frame scale" if args.per_frame_scale else "ICP"
+    save_error_plot(args.out, frames, info["camera1"][0], baseline_error, error,
+                    label, comparison_error)
     step = float(np.median(np.diff(frames))) if len(frames) > 1 else 1.0
     render_videos(args.recordings, args.out, frames, info["camera1"][0] / step,
-                  sizes, observed, projected, valid, args.output_width)
+                  sizes, observed, projected, valid, args.output_width, label)
     print(json.dumps({key: value for key, value in summary.items() if key != "icp_history"},
                      indent=2))
 

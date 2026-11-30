@@ -85,6 +85,55 @@ def fit_rigid_ransac(source: np.ndarray, target: np.ndarray, *,
     }
 
 
+def normalize_skeleton_scale_per_frame(source_frames: np.ndarray,
+                                       target_frames: np.ndarray,
+                                       body_mask: np.ndarray) -> dict:
+    """Match each source skeleton's centered RMS body size to its target frame.
+
+    The size is sqrt(mean(||joint - body_centroid||^2)) over corresponding
+    valid body joints. Scale all source joints about that frame's body centroid,
+    preserving the source skeleton's camera-frame location. The returned scale
+    converts camera-1 lengths to camera-2 lengths and can be undone after the
+    inverse camera transform.
+    """
+    source = np.asarray(source_frames, dtype=np.float64)
+    target = np.asarray(target_frames, dtype=np.float64)
+    mask = np.asarray(body_mask, dtype=bool)
+    if (source.shape != target.shape or source.ndim != 3 or source.shape[2] != 3
+            or mask.shape != source.shape[:2]):
+        raise ValueError("Skeleton arrays must have matching (frames, joints, 3) shapes and mask")
+    normalized = source.copy()
+    scales = np.full(len(source), np.nan)
+    centers = np.full((len(source), 3), np.nan)
+    source_sizes = np.full(len(source), np.nan)
+    target_sizes = np.full(len(source), np.nan)
+    for frame in range(len(source)):
+        valid = mask[frame] & np.isfinite(source[frame]).all(axis=1) & np.isfinite(target[frame]).all(axis=1)
+        if valid.sum() < 6:
+            raise ValueError(f"Frame {frame} has fewer than six paired body joints")
+        source_body = source[frame, valid]
+        target_body = target[frame, valid]
+        center = source_body.mean(axis=0)
+        target_center = target_body.mean(axis=0)
+        source_size = float(np.sqrt(np.mean(np.sum((source_body - center) ** 2, axis=1))))
+        target_size = float(np.sqrt(np.mean(np.sum((target_body - target_center) ** 2, axis=1))))
+        if source_size <= 1e-9 or target_size <= 1e-9:
+            raise ValueError(f"Frame {frame} has a degenerate body skeleton")
+        scale = target_size / source_size
+        normalized[frame] = center + scale * (source[frame] - center)
+        scales[frame] = scale
+        centers[frame] = center
+        source_sizes[frame] = source_size
+        target_sizes[frame] = target_size
+    return {
+        "normalized": normalized,
+        "scales": scales,
+        "centers": centers,
+        "source_sizes": source_sizes,
+        "target_sizes": target_sizes,
+    }
+
+
 def fit_rigid_icp(source_frames: np.ndarray, target_frames: np.ndarray,
                   source_mask: np.ndarray, target_mask: np.ndarray, *,
                   initial_rotation: np.ndarray, initial_translation: np.ndarray,
