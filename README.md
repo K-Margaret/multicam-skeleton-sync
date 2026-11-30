@@ -209,3 +209,10 @@ renders both body-only MP4s. `body_error_over_time.png` compares methods, and
 `scale_difference_over_time.png` plots the framewise camera-2-versus-camera-1
 body size difference against time. These are pose-model diagnostics, not a
 measurement of anatomically exact joint centers.
+
+To compare all eight saved alignment variants on the same body-joint errors,
+run `python scripts/plot_unified_alignment_errors.py`. It creates
+`outputs/unified_alignment_error_over_time.png` (camera by PnP face policy)
+and `outputs/unified_alignment_error_summary.json`. All runs must contain the
+same paired frames and valid body-joint masks; the script checks both before
+plotting.
