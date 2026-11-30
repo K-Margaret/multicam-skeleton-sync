@@ -31,7 +31,8 @@ CAMERAS = ("camera1", "camera2")
 
 def render_videos(recordings: Path, out: Path, frames: np.ndarray, fps: float,
                   sizes: dict, observed: dict, projected: dict, valid: dict,
-                  output_width: int, method_label: str = "ICP") -> None:
+                  output_width: int, method_label: str = "ICP",
+                  file_suffix: str = "icp") -> None:
     """Decode both sources in order, avoiding a costly seek on every frame."""
     captures = {camera: cv2.VideoCapture(str(recordings / f"{camera}.mov"))
                 for camera in CAMERAS}
@@ -41,7 +42,7 @@ def render_videos(recordings: Path, out: Path, frames: np.ndarray, fps: float,
         for camera in CAMERAS:
             if not captures[camera].isOpened():
                 raise ValueError(f"Cannot open {camera} recording")
-            path = out / f"{camera}_from_other_3d_icp.mp4"
+            path = out / f"{camera}_from_other_3d_{file_suffix}.mp4"
             writers[camera] = cv2.VideoWriter(
                 str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps,
                 overlay_size(*sizes[camera], output_width),

@@ -281,3 +281,31 @@ Karla overlay MP4s and an NPZ in its own subfolder. The root folder also
 contains an error-over-time comparison and a held-out body-part bar plot.
 Separate per-part transforms form a diagnostic warp, not a single physical
 camera pose.
+
+### One RANSAC camera transform from all body-part matches
+
+The first independent-3D fit already estimates one rotation and translation
+with RANSAC over labeled body joints from all paired frames. To first discover
+additional 3D correspondences within each body part, then robustly fit one
+shared transform over all frames, run:
+
+```bash
+python scripts/fit_body_part_ransac.py \
+  --input outputs/independent_3d_fit_no_face/cross_camera_joints.npz \
+  --out outputs/body_part_global_ransac_pnp_no_face
+
+python scripts/fit_body_part_ransac.py \
+  --input outputs/independent_3d_fit_no_face/cross_camera_joints.npz \
+  --per-frame-scale \
+  --out outputs/body_part_global_ransac_scaled_pnp_no_face
+```
+
+For each synchronized frame, mutual nearest 3D neighbors are found inside
+the same arm, torso, or leg group. A labeled-joint RANSAC initializes the
+search; two rounds of matching and RANSAC produce one final `R_12` and
+`t_12`. The saved NPZ records matched joint pairs and RANSAC inliers. The
+summary compares labeled-joint RANSAC and part-matched RANSAC on every fifth
+held-out frame, then reports an all-frame refit. The root output folder has
+both cross-projection MP4s and an error-over-time plot. Face joints are
+excluded from PnP and this registration. Per-frame scale normalization is
+diagnostic and changes the geometric meaning of the fitted transform.
