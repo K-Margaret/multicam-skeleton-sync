@@ -219,7 +219,8 @@ includes a separate stereo-triangulation row. COCO and MediaPipe use different
 body joints, so compare within a row. The script checks that variants within
 each family have matching frames and valid-joint masks.
 
-Purple bands show camera-specific depth motion inferred from the earlier
+The unified figure uses one shared vertical pixel-error scale. The same
+script also classifies camera-specific depth motion from the earlier
 triangulated 3D body joints. The detector smooths each joint over 0.25 s and
 marks a frame when at least three visible body joints move along camera Z at
 0.25 torso lengths/s or faster and their Z speed exceeds their XY speed. It
@@ -231,3 +232,13 @@ in `outputs/unified_depth_motion_error_table.csv`, and exact frame masks are
 saved in `outputs/unified_depth_motion_masks.npz`. The motion labels come from
 stereo triangulation, so they are estimates rather than independent ground
 truth.
+
+For anatomical error curves, run `python scripts/plot_joint_group_errors.py`.
+It saves one PNG per alignment mode, with Yu and Karla panels, in
+`outputs/joint_group_error_plots/`. Each line is the per-frame arithmetic
+mean of available joint pixel errors in a disjoint group: face, left arm and
+hand, right arm and hand, torso, or legs. Shoulders and hips belong to torso;
+elbows, wrists, and hands belong to arms; knees, ankles, and feet belong to
+legs. Figures within each detector family use the same vertical scale.
+`joint_group_error_summary.json` records group membership and pooled means.
+Face lines are absent when the saved mode excluded face errors.

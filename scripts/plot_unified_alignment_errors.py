@@ -159,12 +159,6 @@ def split_rms(errors: np.ndarray, depth_mask: np.ndarray) -> dict:
     return result
 
 
-def shade_intervals(axis, intervals: list[tuple[int, int]], fps: float) -> None:
-    for index, (start, stop) in enumerate(intervals):
-        axis.axvspan(start / fps, stop / fps, color="#a855f7", alpha=0.14,
-                     label="Depth motion" if index == 0 else None, zorder=0)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--outputs", type=Path, default=PROJECT / "outputs")
@@ -211,7 +205,7 @@ def main() -> None:
     offset = 1 if stereo_available else 0
     time_s = reference_frames / fps
     fig, axes = plt.subplots(2 + offset, 2, figsize=(16, 9 + 4 * offset),
-                             sharex=True, sharey="row")
+                             sharex=True, sharey=True)
     summary = {"fps": fps, "frames": len(reference_frames),
                "error_definition": "RMS 2D pixel distance to detected body joints; stereo uses 12 COCO joints, independent 3D uses 22 MediaPipe joints",
                "groups": {}}
@@ -229,8 +223,6 @@ def main() -> None:
                               for start, stop in motion["intervals"]],
             }
         summary["stereo_triangulation"] = {}
-        for col, camera in enumerate(CAMERAS):
-            shade_intervals(axes[0, col], depth_motion[camera]["intervals"], fps)
         stereo_masks = None
         for label, relative_path, color in STEREO_METHODS:
             path = args.stereo / relative_path
@@ -265,10 +257,6 @@ def main() -> None:
             axis.legend(loc="upper right", fontsize=8, framealpha=0.9)
     for col, (group_name, methods) in enumerate(groups):
         summary["groups"][group_name] = {}
-        if depth_motion is not None:
-            for row, camera in enumerate(CAMERAS):
-                shade_intervals(axes[row + offset, col],
-                                depth_motion[camera]["intervals"], fps)
         for label, relative_path, _ in methods:
             run, color, _ = loaded[(group_name, label)]
             camera_rms = {}
@@ -296,10 +284,16 @@ def main() -> None:
             axis.legend(loc="upper right", fontsize=8, framealpha=0.9)
         axes[1 + offset, col].set_xlabel("Time (s)")
 
+    highest = max(float(np.nanmax(line.get_ydata()))
+                  for axis in axes.flat for line in axis.lines)
+    upper = float(50 * np.ceil(highest / 50))
+    for axis in axes.flat:
+        axis.set_ylim(0, upper)
+    summary["unified_plot_y_limits_px"] = [0, upper]
     fig.suptitle(f"Cross-camera alignment error across {len(reference_frames)} paired frames",
                  fontsize=16)
     fig.text(0.5, 0.015,
-             "Purple bands: optical-axis body motion. Stereo uses COCO joints; independent 3D uses MediaPipe joints. Compare methods within each family.",
+             "All panels share one pixel-error scale. Stereo uses COCO joints; independent 3D uses MediaPipe joints. Compare methods within each family.",
              ha="center", fontsize=10)
     fig.tight_layout(rect=(0, 0.035, 1, 0.96))
     args.out.parent.mkdir(parents=True, exist_ok=True)
