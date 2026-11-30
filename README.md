@@ -210,9 +210,11 @@ renders both body-only MP4s. `body_error_over_time.png` compares methods, and
 body size difference against time. These are pose-model diagnostics, not a
 measurement of anatomically exact joint centers.
 
-To compare all eight saved alignment variants on the same body-joint errors,
-run `python scripts/plot_unified_alignment_errors.py`. It creates
-`outputs/unified_alignment_error_over_time.png` (camera by PnP face policy)
-and `outputs/unified_alignment_error_summary.json`. All runs must contain the
-same paired frames and valid body-joint masks; the script checks both before
-plotting.
+To compare the eight saved independent-3D variants on the same body-joint
+errors, run `python scripts/plot_unified_alignment_errors.py`. It creates
+`outputs/unified_alignment_error_over_time.png` and
+`outputs/unified_alignment_error_summary.json`. If the earlier
+`final_proj/outputs/all_frames_stereo` runs are available, the figure also
+includes a separate stereo-triangulation row. COCO and MediaPipe use different
+body joints, so compare within a row. The script checks that variants within
+each family have matching frames and valid-joint masks.
