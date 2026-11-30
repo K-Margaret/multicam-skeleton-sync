@@ -8,7 +8,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from rigid_registration import (
-    fit_rigid, fit_rigid_icp, fit_rigid_ransac,
+    estimate_joint_offsets, fit_rigid, fit_rigid_icp, fit_rigid_ransac,
+    gaussian_smooth_joints,
     normalize_skeleton_scale_per_frame,
 )
 
@@ -78,6 +79,31 @@ class RigidRegistrationTests(unittest.TestCase):
             (result["normalized"] - result["normalized"].mean(axis=1)[:, None]) ** 2,
             axis=2), axis=1))
         np.testing.assert_allclose(normalized_size, result["target_sizes"], atol=1e-12)
+
+    def test_gaussian_smoothing_reduces_independent_joint_jitter(self):
+        rng = np.random.default_rng(43)
+        frames = np.arange(120, dtype=float)
+        true = np.stack([frames * 0.01, np.sin(frames / 35),
+                         np.ones_like(frames)], axis=1)[:, None, :]
+        noisy = true + rng.normal(scale=0.04, size=true.shape)
+        smoothed = gaussian_smooth_joints(noisy, 1.5)
+        self.assertLess(np.mean((smoothed - true) ** 2),
+                        np.mean((noisy - true) ** 2))
+        np.testing.assert_allclose(gaussian_smooth_joints(noisy, 0), noisy)
+
+    def test_bounded_joint_offset_ignores_outlying_frames(self):
+        rng = np.random.default_rng(47)
+        source = rng.normal(size=(40, 9, 3))
+        actual_offset = np.zeros((9, 3))
+        actual_offset[4] = [0.025, -0.01, 0.0]
+        target = source + actual_offset
+        target += rng.normal(scale=0.002, size=target.shape)
+        target[::8, 4] += 0.5
+        mask = np.ones((40, 9), dtype=bool)
+        result = estimate_joint_offsets(source, target, mask, np.eye(3),
+                                        np.zeros(3), max_shift_m=0.03)
+        np.testing.assert_allclose(result[4], actual_offset[4], atol=0.002)
+        self.assertLessEqual(np.linalg.norm(result[4]), 0.03 + 1e-12)
 
 
 if __name__ == "__main__":

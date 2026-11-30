@@ -134,6 +134,73 @@ def normalize_skeleton_scale_per_frame(source_frames: np.ndarray,
     }
 
 
+def gaussian_smooth_joints(points: np.ndarray, sigma_frames: float) -> np.ndarray:
+    """Smooth each 3D joint through time with a Gaussian kernel.
+
+    Missing coordinates are omitted from the weighted average. Reflecting
+    boundary padding avoids shrinking the skeleton at the first and last frame.
+    """
+    points = np.asarray(points, dtype=np.float64)
+    if points.ndim != 3 or points.shape[2] != 3 or len(points) == 0:
+        raise ValueError("points must have shape (frames, joints, 3)")
+    if not np.isfinite(sigma_frames) or sigma_frames < 0:
+        raise ValueError("sigma_frames must be finite and nonnegative")
+    if sigma_frames == 0:
+        return points.copy()
+    radius = max(1, int(np.ceil(3 * sigma_frames)))
+    offsets = np.arange(-radius, radius + 1)
+    weights = np.exp(-0.5 * (offsets / sigma_frames) ** 2)
+    weights /= weights.sum()
+    mode = "reflect" if len(points) > 1 else "edge"
+    finite = np.isfinite(points)
+    values = np.pad(np.where(finite, points, 0.0),
+                    ((radius, radius), (0, 0), (0, 0)), mode=mode)
+    available = np.pad(finite.astype(np.float64),
+                       ((radius, radius), (0, 0), (0, 0)), mode=mode)
+    numerator = np.zeros_like(points)
+    denominator = np.zeros_like(points)
+    for position, weight in enumerate(weights):
+        numerator += weight * values[position:position + len(points)]
+        denominator += weight * available[position:position + len(points)]
+    return np.divide(numerator, denominator,
+                     out=np.full_like(points, np.nan), where=denominator > 0)
+
+
+def estimate_joint_offsets(source_frames: np.ndarray, target_frames: np.ndarray,
+                           valid_mask: np.ndarray, rotation: np.ndarray,
+                           translation: np.ndarray, max_shift_m: float) -> np.ndarray:
+    """Estimate one bounded camera-1-frame correction per joint.
+
+    The correction is the coordinate-wise median 3D residual after an initial
+    rigid fit. Only the supplied training frames should enter this function;
+    the same learned offsets can then be evaluated on held-out frames.
+    """
+    source = np.asarray(source_frames, dtype=np.float64)
+    target = np.asarray(target_frames, dtype=np.float64)
+    mask = np.asarray(valid_mask, dtype=bool)
+    rotation = np.asarray(rotation, dtype=np.float64)
+    translation = np.asarray(translation, dtype=np.float64)
+    if (source.shape != target.shape or source.ndim != 3 or source.shape[2] != 3
+            or mask.shape != source.shape[:2] or rotation.shape != (3, 3)
+            or translation.shape != (3,) or not np.isfinite(max_shift_m)
+            or max_shift_m < 0):
+        raise ValueError("Invalid joint arrays, transform, mask, or shift limit")
+    offsets = np.zeros((source.shape[1], 3), dtype=np.float64)
+    if max_shift_m == 0:
+        return offsets
+    residual = (target - translation) @ rotation - source
+    for joint in range(source.shape[1]):
+        good = mask[:, joint] & np.isfinite(residual[:, joint]).all(axis=1)
+        if good.sum() < 6:
+            continue
+        offset = np.median(residual[good, joint], axis=0)
+        length = np.linalg.norm(offset)
+        if length > max_shift_m:
+            offset *= max_shift_m / length
+        offsets[joint] = offset
+    return offsets
+
+
 def fit_rigid_icp(source_frames: np.ndarray, target_frames: np.ndarray,
                   source_mask: np.ndarray, target_mask: np.ndarray, *,
                   initial_rotation: np.ndarray, initial_translation: np.ndarray,

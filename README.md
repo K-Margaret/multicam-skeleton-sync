@@ -157,3 +157,34 @@ NPZ stores every factor and normalized 3D skeleton. With `--compare-to-icp`,
 the error plot includes RANSAC, unscaled ICP, and scaled ICP. Matching this
 size statistic exactly does not guarantee lower reprojection error because
 the independent 3D skeleton shapes can differ.
+
+### Body-only output and joint-jitter experiment
+
+The ICP fit above already excludes face joints by default. To also omit face
+points from the overlays and pixel-error metrics, run:
+
+```bash
+python scripts/project_independent_skeletons_icp.py \
+  --no-face \
+  --out outputs/body_only_icp
+```
+
+To test whether small 3D joint-location errors explain some of the remaining
+misalignment, run:
+
+```bash
+python scripts/optimize_body_skeleton_alignment.py \
+  --out outputs/body_only_gaussian_alignment
+```
+
+This searches Gaussian temporal smoothing widths, optional per-frame body
+size matching, and bounded per-joint 3D offsets. The offsets are medians of
+training-frame 3D residuals, capped at each candidate's maximum; they are
+constant per joint rather than freely adjusted in every frame. Every fifth
+frame is held out while choosing settings by body-only cross-projection error
+against the **original, unsmoothed 2D detections**. A second held-out split
+checks the selected settings. The selected method is refit on all frames and
+renders both body-only MP4s. `body_error_over_time.png` compares methods, and
+`scale_difference_over_time.png` plots the framewise camera-2-versus-camera-1
+body size difference against time. These are pose-model diagnostics, not a
+measurement of anatomically exact joint centers.

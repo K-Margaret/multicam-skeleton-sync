@@ -116,6 +116,8 @@ def main() -> None:
     parser.add_argument("--trim-fraction", type=float, default=0.9)
     parser.add_argument("--icp-iters", type=int, default=50)
     parser.add_argument("--include-face-in-fit", action="store_true")
+    parser.add_argument("--no-face", action="store_true",
+                        help="Exclude face joints 0-10 from error metrics and overlay videos")
     parser.add_argument("--per-frame-scale", action="store_true",
                         help="Scale camera 1's 3D body skeleton about its center in each frame "
                              "to match camera 2's centered RMS body size")
@@ -128,6 +130,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.output_width < 2:
         parser.error("--output-width must be at least 2")
+    if args.no_face and args.include_face_in_fit:
+        parser.error("--no-face cannot be combined with --include-face-in-fit")
 
     with np.load(args.input) as data:
         frames = data["frames"].astype(int)
@@ -139,6 +143,9 @@ def main() -> None:
                     if args.include_face_in_fit else data["fit_mask"].copy())
         unscaled_rotation = data["R_12"].copy()
         unscaled_translation = data["t_12"].copy()
+    if args.no_face:
+        for camera in CAMERAS:
+            baseline_error[camera][:, :11] = np.nan
     if len(frames) == 0 or np.any(np.diff(frames) <= 0):
         raise ValueError("Input frame indices must be nonempty and strictly increasing")
     if fit_mask.sum() < 6:
@@ -151,6 +158,9 @@ def main() -> None:
             comparison_error = {
                 camera: prior[f"{camera}_error_px"].copy() for camera in CAMERAS
             }
+            if args.no_face:
+                for camera in CAMERAS:
+                    comparison_error[camera][:, :11] = np.nan
 
     scales = np.ones(len(frames))
     centers = np.zeros((len(frames), 3))
@@ -192,6 +202,8 @@ def main() -> None:
     )
     rotation, translation = fit["rotation"], fit["translation"]
     common = baseline_valid["camera1"] & baseline_valid["camera2"]
+    if args.no_face:
+        common[:, :11] = False
     projected = {camera: np.full_like(observed[camera], np.nan) for camera in CAMERAS}
     error = {camera: np.full(common.shape, np.nan) for camera in CAMERAS}
     valid = {camera: np.zeros(common.shape, dtype=bool) for camera in CAMERAS}
@@ -241,6 +253,7 @@ def main() -> None:
                    if args.per_frame_scale else
                    "frame-local mutual-nearest-neighbor trimmed ICP, initialized by labeled-joint RANSAC"),
         "frames_paired": int(len(frames)),
+        "face_excluded_from_outputs": args.no_face,
         "icp_iterations": len(fit["history"]),
         "icp_candidate_pairs_final": fit["history"][-1]["candidate_pairs"],
         "icp_used_pairs_final": fit["history"][-1]["used_pairs"],
@@ -293,6 +306,8 @@ def main() -> None:
                         camera2_body_size=target_sizes,
                         icp_match_rms_m=np.array([item["rms_m"] for item in fit["history"]]))
     label = "ICP + per-frame scale" if args.per_frame_scale else "ICP"
+    if args.no_face:
+        label = "Body " + label
     save_error_plot(args.out, frames, info["camera1"][0], baseline_error, error,
                     label, comparison_error)
     step = float(np.median(np.diff(frames))) if len(frames) > 1 else 1.0
