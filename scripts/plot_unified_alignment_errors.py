@@ -11,6 +11,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
+from mediapipe_self_reprojection import self_reprojection_errors
+
 
 PROJECT = Path(__file__).resolve().parents[1]
 CAMERAS = ("camera1", "camera2")
@@ -54,14 +56,15 @@ def read_stereo_run(path: Path) -> dict:
 
 
 def plot_errors(axis, time_s: np.ndarray, errors: np.ndarray, label: str,
-                color: str) -> float:
+                color: str, linestyle: str = "-") -> float:
     finite = np.isfinite(errors)
     overall = float(np.sqrt(np.mean(errors[finite] ** 2)))
     frame_count = finite.sum(axis=1)
     per_frame = np.full(len(errors), np.nan)
     np.divide(np.nansum(errors ** 2, axis=1), frame_count,
               out=per_frame, where=frame_count > 0)
-    axis.plot(time_s, np.sqrt(per_frame), color=color, linewidth=1.1,
+    axis.plot(time_s, np.sqrt(per_frame), color=color, linestyle=linestyle,
+              linewidth=1.1,
               alpha=0.84, label=f"{label} ({overall:.1f} px)")
     return overall
 
@@ -164,6 +167,10 @@ def main() -> None:
     parser.add_argument("--outputs", type=Path, default=PROJECT / "outputs")
     parser.add_argument("--recording", type=Path,
                         default=PROJECT / "assets/recordings/camera1.mov")
+    parser.add_argument("--camera2-recording", type=Path,
+                        default=PROJECT / "assets/recordings/camera2.mov")
+    parser.add_argument("--calibration", type=Path,
+                        default=PROJECT / "outputs/video_camera_calibration")
     parser.add_argument("--stereo", type=Path,
                         default=PROJECT.parent / "final_proj/outputs/all_frames_stereo",
                         help="Earlier Keypoint R-CNN stereo results; omit the row if absent")
@@ -254,7 +261,32 @@ def main() -> None:
             axis.set_title(f"{'Yu' if camera == 'camera1' else 'Karla'} • stereo triangulation (COCO body)")
             axis.set_ylabel("Body-joint reprojection RMS (px)")
             axis.grid(alpha=0.25)
-            axis.legend(loc="upper right", fontsize=8, framealpha=0.9)
+        summary["mediapipe_self_reprojection"] = {}
+        for policy, relative_path, color, style in (
+            ("face PnP", "independent_3d_fit/cross_camera_joints.npz", "#7c3aed", "--"),
+            ("body PnP", "independent_3d_fit_no_face/cross_camera_joints.npz", "#0f766e", ":"),
+        ):
+            source = args.outputs / relative_path
+            if not source.exists():
+                continue
+            run = self_reprojection_errors(source, args.calibration,
+                                           args.camera2_recording)
+            if not np.array_equal(run["frames"], reference_frames):
+                raise ValueError(f"MediaPipe self-projection frames differ: {source}")
+            camera_rms = {}
+            for col, camera in enumerate(CAMERAS):
+                body_errors = run["errors"][camera][:, 11:33]
+                camera_rms[camera] = plot_errors(
+                    axes[0, col], time_s, body_errors,
+                    f"MediaPipe 3D → own 2D ({policy})", color, style,
+                )
+            summary["mediapipe_self_reprojection"][policy] = {
+                "source": relative_path, "rms_px": camera_rms,
+                "definition": run["definition"],
+                "joint_set": "MediaPipe body joints 11-32",
+            }
+        for col in range(2):
+            axes[0, col].legend(loc="upper right", fontsize=8, framealpha=0.9)
     for col, (group_name, methods) in enumerate(groups):
         summary["groups"][group_name] = {}
         for label, relative_path, _ in methods:
@@ -293,7 +325,7 @@ def main() -> None:
     fig.suptitle(f"Cross-camera alignment error across {len(reference_frames)} paired frames",
                  fontsize=16)
     fig.text(0.5, 0.015,
-             "All panels share one pixel-error scale. Stereo uses COCO joints; independent 3D uses MediaPipe joints. Compare methods within each family.",
+             "Shared pixel-error scale. Top-row MediaPipe lines are same-camera 3D→2D fits; stereo uses COCO joints, MediaPipe uses its own joints.",
              ha="center", fontsize=10)
     fig.tight_layout(rect=(0, 0.035, 1, 0.96))
     args.out.parent.mkdir(parents=True, exist_ok=True)

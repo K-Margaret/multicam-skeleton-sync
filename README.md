@@ -219,6 +219,15 @@ includes a separate stereo-triangulation row. COCO and MediaPipe use different
 body joints, so compare within a row. The script checks that variants within
 each family have matching frames and valid-joint masks.
 
+The top stereo row also plots MediaPipe 3D back-projected into its **own**
+camera image: a dashed line for the original face-assisted PnP fit and a
+dotted line for body-only PnP. These use the saved independent 3D joints,
+the same camera intrinsics and lens distortion, and the same visibility mask
+as the cross-camera runs. Their 2D reference comes from MediaPipe, whereas
+stereo triangulation uses COCO Keypoint R-CNN detections; compare their trends
+with that detector difference in mind. The lower rows remain cross-camera
+projection errors.
+
 The unified figure uses one shared vertical pixel-error scale. The same
 script also classifies camera-specific depth motion from the earlier
 triangulated 3D body joints. The detector smooths each joint over 0.25 s and
@@ -242,3 +251,6 @@ elbows, wrists, and hands belong to arms; knees, ankles, and feet belong to
 legs. Figures within each detector family use the same vertical scale.
 `joint_group_error_summary.json` records group membership and pooled means.
 Face lines are absent when the saved mode excluded face errors.
+The two triangulation group figures also include dashed MediaPipe
+same-camera back-projection lines in matching group colors; their solid
+lines show stereo triangulation. Both detectors use their own joint sets.
