@@ -1,0 +1,66 @@
+"""Synthetic checks for rigid camera registration with mislabeled joints."""
+
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from rigid_registration import fit_rigid, fit_rigid_icp, fit_rigid_ransac
+
+
+class RigidRegistrationTests(unittest.TestCase):
+    def test_ransac_recovers_pose_despite_outliers(self):
+        rng = np.random.default_rng(17)
+        source = rng.normal(size=(70, 3))
+        angle = 0.42
+        rotation = np.array([[np.cos(angle), -np.sin(angle), 0],
+                             [np.sin(angle), np.cos(angle), 0],
+                             [0, 0, 1]])
+        translation = np.array([0.4, -0.2, 0.7])
+        target = source @ rotation.T + translation
+        target += rng.normal(scale=0.003, size=target.shape)
+        target[::6] += rng.normal(scale=0.8, size=target[::6].shape)
+
+        fitted = fit_rigid_ransac(source, target, threshold_m=0.025,
+                                  iterations=1000, seed=3)
+        self.assertGreaterEqual(fitted["inliers"].sum(), 55)
+        np.testing.assert_allclose(fitted["rotation"], rotation, atol=0.01)
+        np.testing.assert_allclose(fitted["translation"], translation, atol=0.01)
+
+    def test_rejects_collinear_joints(self):
+        source = np.array([[0., 0., 0.], [1., 0., 0.], [2., 0., 0.]])
+        with self.assertRaises(ValueError):
+            fit_rigid(source, source + 1)
+
+    def test_icp_matches_unlabeled_points_within_each_frame(self):
+        rng = np.random.default_rng(29)
+        source = rng.normal(size=(8, 24, 3))
+        angle = 0.35
+        rotation = np.array([[np.cos(angle), -np.sin(angle), 0],
+                             [np.sin(angle), np.cos(angle), 0],
+                             [0, 0, 1]])
+        translation = np.array([0.6, -0.15, 0.4])
+        target = source @ rotation.T + translation
+        target += rng.normal(scale=0.002, size=target.shape)
+        target = np.stack([frame[rng.permutation(len(frame))] for frame in target])
+        source_mask = np.ones(source.shape[:2], dtype=bool)
+        target_mask = np.ones(target.shape[:2], dtype=bool)
+        initial_angle = 0.32
+        initial_rotation = np.array([[np.cos(initial_angle), -np.sin(initial_angle), 0],
+                                     [np.sin(initial_angle), np.cos(initial_angle), 0],
+                                     [0, 0, 1]])
+        result = fit_rigid_icp(
+            source, target, source_mask, target_mask,
+            initial_rotation=initial_rotation,
+            initial_translation=translation + [0.04, -0.03, 0.02],
+            max_distance_m=0.2,
+        )
+        np.testing.assert_allclose(result["rotation"], rotation, atol=0.005)
+        np.testing.assert_allclose(result["translation"], translation, atol=0.005)
+        self.assertGreater(result["history"][-1]["used_pairs"], 100)
+
+
+if __name__ == "__main__":
+    unittest.main()

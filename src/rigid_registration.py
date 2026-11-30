@@ -1,0 +1,164 @@
+"""Rigid registration of corresponding 3D points in two camera frames."""
+
+import numpy as np
+
+
+def fit_rigid(source: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Find R, t minimizing ||R @ source_i + t - target_i|| squared.
+
+    Points are rows, so transformed points are ``source @ R.T + t``.
+    Both sets must already use the same length unit and known correspondences.
+    """
+    source = np.asarray(source, dtype=np.float64)
+    target = np.asarray(target, dtype=np.float64)
+    if source.shape != target.shape or source.ndim != 2 or source.shape[1] != 3:
+        raise ValueError("source and target must have the same (N, 3) shape")
+    if len(source) < 3 or not np.isfinite(source).all() or not np.isfinite(target).all():
+        raise ValueError("At least three finite correspondences are required")
+    source_center = source.mean(axis=0)
+    target_center = target.mean(axis=0)
+    a = source - source_center
+    b = target - target_center
+    if np.linalg.matrix_rank(a, tol=1e-7) < 2 or np.linalg.matrix_rank(b, tol=1e-7) < 2:
+        raise ValueError("Corresponding points must not be collinear")
+    u, _, vt = np.linalg.svd(a.T @ b)
+    correction = np.eye(3)
+    correction[2, 2] = np.sign(np.linalg.det(vt.T @ u.T))
+    rotation = vt.T @ correction @ u.T
+    translation = target_center - rotation @ source_center
+    return rotation, translation
+
+
+def fit_rigid_ransac(source: np.ndarray, target: np.ndarray, *,
+                     threshold_m: float = 0.15, iterations: int = 2000,
+                     seed: int = 0) -> dict:
+    """Estimate a single camera-1-to-camera-2 pose from labeled 3D pairs.
+
+    RANSAC rejects bad joint detections; it does not discover correspondences.
+    The final pose is refit on its inliers with least squares.
+    """
+    source = np.asarray(source, dtype=np.float64)
+    target = np.asarray(target, dtype=np.float64)
+    if source.shape != target.shape or source.ndim != 2 or source.shape[1] != 3:
+        raise ValueError("source and target must have the same (N, 3) shape")
+    if len(source) < 6 or not np.isfinite(source).all() or not np.isfinite(target).all():
+        raise ValueError("At least six finite correspondences are required")
+    if threshold_m <= 0 or iterations < 1:
+        raise ValueError("threshold_m and iterations must be positive")
+
+    rng = np.random.default_rng(seed)
+    best_mask = None
+    best_score = (-1, -np.inf)
+    for _ in range(iterations):
+        sample = rng.choice(len(source), 3, replace=False)
+        try:
+            rotation, translation = fit_rigid(source[sample], target[sample])
+        except ValueError:
+            continue
+        residual = np.linalg.norm(source @ rotation.T + translation - target, axis=1)
+        inliers = residual <= threshold_m
+        count = int(inliers.sum())
+        if count < 3:
+            continue
+        score = (count, -float(np.mean(residual[inliers] ** 2)))
+        if score > best_score:
+            best_mask, best_score = inliers, score
+    if best_mask is None or best_mask.sum() < 6:
+        raise ValueError("No rigid camera transform has at least six 3D inliers")
+
+    # Reclassify after least-squares refinement, then refit the final inlier set.
+    for _ in range(3):
+        rotation, translation = fit_rigid(source[best_mask], target[best_mask])
+        residual = np.linalg.norm(source @ rotation.T + translation - target, axis=1)
+        updated = residual <= threshold_m
+        if updated.sum() < 6 or np.array_equal(updated, best_mask):
+            break
+        best_mask = updated
+    rotation, translation = fit_rigid(source[best_mask], target[best_mask])
+    residual = np.linalg.norm(source @ rotation.T + translation - target, axis=1)
+    return {
+        "rotation": rotation,
+        "translation": translation,
+        "inliers": best_mask,
+        "residual_m": residual,
+        "inlier_rms_m": float(np.sqrt(np.mean(residual[best_mask] ** 2))),
+    }
+
+
+def fit_rigid_icp(source_frames: np.ndarray, target_frames: np.ndarray,
+                  source_mask: np.ndarray, target_mask: np.ndarray, *,
+                  initial_rotation: np.ndarray, initial_translation: np.ndarray,
+                  max_distance_m: float = 0.2, trim_fraction: float = 0.9,
+                  max_iterations: int = 50, tolerance: float = 1e-7) -> dict:
+    """Refine one rigid transform using frame-local nearest-neighbor ICP.
+
+    Joint indices are not used to choose ICP correspondences. A source joint
+    can match any target joint in the same synchronized frame. Only mutual
+    nearest neighbors within ``max_distance_m`` enter the trimmed rigid fit.
+    The caller supplies an initial transform because ICP is a local optimizer.
+    """
+    source = np.asarray(source_frames, dtype=np.float64)
+    target = np.asarray(target_frames, dtype=np.float64)
+    source_mask = np.asarray(source_mask, dtype=bool).copy()
+    target_mask = np.asarray(target_mask, dtype=bool).copy()
+    rotation = np.asarray(initial_rotation, dtype=np.float64).copy()
+    translation = np.asarray(initial_translation, dtype=np.float64).copy()
+    if (source.shape != target.shape or source.ndim != 3 or source.shape[2] != 3
+            or source_mask.shape != source.shape[:2]
+            or target_mask.shape != target.shape[:2]):
+        raise ValueError("Point clouds must have matching (frames, joints, 3) shapes and masks")
+    if rotation.shape != (3, 3) or translation.shape != (3,):
+        raise ValueError("Initial rotation and translation must have shapes (3, 3) and (3,)")
+    if (not np.isfinite(rotation).all() or not np.isfinite(translation).all()
+            or max_distance_m <= 0 or not 0 < trim_fraction <= 1
+            or max_iterations < 1 or tolerance < 0):
+        raise ValueError("ICP parameters and initial transform must be finite and valid")
+
+    source_mask &= np.isfinite(source).all(axis=2)
+    target_mask &= np.isfinite(target).all(axis=2)
+    history = []
+    for iteration in range(max_iterations):
+        matched_source, matched_target, distances = [], [], []
+        for frame in range(len(source)):
+            source_points = source[frame, source_mask[frame]]
+            target_points = target[frame, target_mask[frame]]
+            if len(source_points) == 0 or len(target_points) == 0:
+                continue
+            transformed = source_points @ rotation.T + translation
+            squared = ((transformed[:, None, :] - target_points[None, :, :]) ** 2).sum(axis=2)
+            nearest_target = squared.argmin(axis=1)
+            nearest_source = squared.argmin(axis=0)
+            source_index = np.arange(len(source_points))
+            distance = np.sqrt(squared[source_index, nearest_target])
+            keep = (nearest_source[nearest_target] == source_index) & (distance <= max_distance_m)
+            if np.any(keep):
+                matched_source.append(source_points[keep])
+                matched_target.append(target_points[nearest_target[keep]])
+                distances.append(distance[keep])
+        if not distances:
+            raise ValueError("ICP found no frame-local 3D correspondences")
+        source_pairs = np.concatenate(matched_source)
+        target_pairs = np.concatenate(matched_target)
+        pair_distances = np.concatenate(distances)
+        keep_count = max(3, int(np.floor(len(pair_distances) * trim_fraction)))
+        if keep_count < 6:
+            raise ValueError("ICP found fewer than six 3D correspondences")
+        selected = np.argpartition(pair_distances, keep_count - 1)[:keep_count]
+        updated_rotation, updated_translation = fit_rigid(source_pairs[selected],
+                                                           target_pairs[selected])
+        residual = np.linalg.norm(source_pairs[selected] @ updated_rotation.T
+                                  + updated_translation - target_pairs[selected], axis=1)
+        rotation_step = float(np.linalg.norm(updated_rotation - rotation))
+        translation_step = float(np.linalg.norm(updated_translation - translation))
+        history.append({
+            "iteration": iteration + 1,
+            "candidate_pairs": int(len(pair_distances)),
+            "used_pairs": int(keep_count),
+            "rms_m": float(np.sqrt(np.mean(residual ** 2))),
+            "rotation_step_frobenius": rotation_step,
+            "translation_step_m": translation_step,
+        })
+        rotation, translation = updated_rotation, updated_translation
+        if max(rotation_step, translation_step) <= tolerance:
+            break
+    return {"rotation": rotation, "translation": translation, "history": history}
