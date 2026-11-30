@@ -20,9 +20,11 @@ def build_approx_K(video_size):
     return K, dist_coeffs
 
 
-def mp_cache_to_camera_coords(mp_cache, K, dist_coeffs, vis_thresh=0.5):
+def mp_cache_to_camera_coords(mp_cache, K, dist_coeffs, vis_thresh=0.5,
+                              exclude_face=False):
     """
     Transforms all cached MediaPipe frames into 3D camera coordinates (meters).
+    When exclude_face is true, PnP uses only body joints 11-32.
     Returns a dict keyed by original frame index.
     """
     w, h = mp_cache["video_size"]
@@ -41,7 +43,8 @@ def mp_cache_to_camera_coords(mp_cache, K, dist_coeffs, vis_thresh=0.5):
             continue
 
         # Keep only clearly visible landmarks for a stable PnP fit
-        valid = [i for i, lm in enumerate(lms_2d) if lm["visibility"] > vis_thresh]
+        valid = [i for i, lm in enumerate(lms_2d)
+                 if lm["visibility"] > vis_thresh and (not exclude_face or i >= 11)]
         if len(valid) < 6:
             cam_coords[idx] = None
             reproj_errors[idx] = np.nan

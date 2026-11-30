@@ -103,6 +103,17 @@ python scripts/project_independent_skeletons.py \
   --out outputs/independent_3d_fit
 ```
 
+To exclude face landmarks from **both** the per-camera PnP rotation and
+translation and the cross-camera registration, pass `--no-face` at this first
+stage. It uses only MediaPipe joints 11–32 for the PnP RANSAC/refinement and
+the later 3D RANSAC fit, and omits face points from saved joints and videos:
+
+```bash
+python scripts/project_independent_skeletons.py \
+  --no-face \
+  --out outputs/independent_3d_fit_no_face
+```
+
 The same camera intrinsic files and centered camera-2 crop convention as the
 stereo overlay script are used. MediaPipe downloads its pose model on the
 first run if it is not cached. The output contains two cross-projection MP4s,
@@ -160,13 +171,20 @@ the independent 3D skeleton shapes can differ.
 
 ### Body-only output and joint-jitter experiment
 
-The ICP fit above already excludes face joints by default. To also omit face
-points from the overlays and pixel-error metrics, run:
+The ICP fit already excludes face joints by default. For a fully body-only
+pipeline, start with the `--no-face` PnP output above, then pass it to ICP.
+Using `--no-face` only at the ICP step cannot undo a face-dependent PnP fit:
 
 ```bash
 python scripts/project_independent_skeletons_icp.py \
+  --input outputs/independent_3d_fit_no_face/cross_camera_joints.npz \
   --no-face \
-  --out outputs/body_only_icp
+  --out outputs/body_only_icp_pnp_no_face
+
+python scripts/project_independent_skeletons_icp.py \
+  --input outputs/independent_3d_fit_no_face/cross_camera_joints.npz \
+  --no-face --per-frame-scale \
+  --out outputs/body_only_scaled_icp_pnp_no_face
 ```
 
 To test whether small 3D joint-location errors explain some of the remaining
@@ -174,7 +192,10 @@ misalignment, run:
 
 ```bash
 python scripts/optimize_body_skeleton_alignment.py \
-  --out outputs/body_only_gaussian_alignment
+  --input outputs/independent_3d_fit_no_face/cross_camera_joints.npz \
+  --baseline-icp outputs/body_only_icp_pnp_no_face/cross_camera_joints_icp.npz \
+  --baseline-scaled-icp outputs/body_only_scaled_icp_pnp_no_face/cross_camera_joints_icp.npz \
+  --out outputs/body_only_gaussian_pnp_no_face
 ```
 
 This searches Gaussian temporal smoothing widths, optional per-frame body

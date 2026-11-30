@@ -127,8 +127,11 @@ def render_videos(recordings: Path, out: Path, frames: list[int], fps: float,
     captures = {camera: cv2.VideoCapture(str(recordings / f"{camera}.mov"))
                 for camera in ("camera1", "camera2")}
     writers = {}
+    next_frame = {camera: 0 for camera in captures}
     try:
         for camera in captures:
+            if not captures[camera].isOpened():
+                raise RuntimeError(f"Cannot open {camera} recording")
             width, height = sizes[camera]
             target_size = overlay_size(width, height, output_width)
             path = out / f"{camera}_from_other_3d.mp4"
@@ -140,14 +143,19 @@ def render_videos(recordings: Path, out: Path, frames: list[int], fps: float,
         for index, frame_number in enumerate(frames):
             for camera in captures:
                 capture = captures[camera]
-                capture.set(cv2.CAP_PROP_POS_FRAMES, frame_number)
-                ok, image = capture.read()
+                while next_frame[camera] <= frame_number:
+                    if not capture.grab():
+                        raise RuntimeError(f"Cannot grab {camera} frame {next_frame[camera]}")
+                    next_frame[camera] += 1
+                ok, image = capture.retrieve()
                 if not ok:
                     raise RuntimeError(f"Cannot read {camera} frame {frame_number}")
                 overlay = draw_overlay(image, observed[camera][index],
                                        projected[camera][index], valid[camera][index],
                                        f"{camera} | frame {frame_number}", output_width)
                 writers[camera].write(overlay)
+            if (index + 1) % 100 == 0 or index + 1 == len(frames):
+                print(f"Rendered {index + 1}/{len(frames)} paired frames", flush=True)
     finally:
         for capture in captures.values():
             capture.release()
@@ -175,6 +183,9 @@ def main() -> None:
     parser.add_argument("--ransac-iters", type=int, default=2000)
     parser.add_argument("--include-face-in-fit", action="store_true",
                         help="Use MediaPipe face landmarks 0-10 in registration")
+    parser.add_argument("--no-face", action="store_true",
+                        help="Exclude face joints 0-10 from per-camera PnP, cross-camera "
+                             "RANSAC, error metrics, and overlay videos")
     args = parser.parse_args()
     if args.target_fps <= 0 or args.inference_width <= 0 or args.output_width <= 0:
         parser.error("FPS and widths must be positive")
@@ -182,6 +193,8 @@ def main() -> None:
         parser.error("--max-frames must be positive")
     if not 0 <= args.visibility <= 1:
         parser.error("--visibility must be between 0 and 1")
+    if args.no_face and args.include_face_in_fit:
+        parser.error("--no-face cannot be combined with --include-face-in-fit")
 
     videos = {camera: args.recordings / f"{camera}.mov"
               for camera in ("camera1", "camera2")}
@@ -205,7 +218,8 @@ def main() -> None:
     if not frames:
         raise ValueError("No paired sampled frames; check video timing and FPS")
     coords = {camera: mp_cache_to_camera_coords(caches[camera], matrices[camera],
-                                                distortion[camera], args.visibility)[0]
+                                                distortion[camera], args.visibility,
+                                                exclude_face=args.no_face)[0]
               for camera in videos}
 
     count = len(frames)
@@ -221,6 +235,11 @@ def main() -> None:
             if landmarks is not None:
                 visible[camera][index] = finite & np.array(
                     [lm["visibility"] >= args.visibility for lm in landmarks], dtype=bool)
+    if args.no_face:
+        for camera in videos:
+            xyz[camera][:, :11] = np.nan
+            observed[camera][:, :11] = np.nan
+            visible[camera][:, :11] = False
 
     common = visible["camera1"] & visible["camera2"]
     common &= np.isfinite(xyz["camera1"]).all(axis=2)
@@ -255,6 +274,10 @@ def main() -> None:
     summary = {
         "method": "independent MediaPipe 3D poses; 3D-3D rigid RANSAC; cross projection",
         "frames_paired": count,
+        "face_excluded_from_pnp_fit_and_outputs": args.no_face,
+        "pnp_joint_indices": list(range(11, 33)) if args.no_face else list(range(33)),
+        "registration_joint_indices": (list(range(33)) if args.include_face_in_fit
+                                       else list(range(11, 33))),
         "fit_correspondences": int(fit_mask.sum()),
         "fit_inliers": int(fit["inliers"].sum()),
         "fit_inlier_rms_m": fit["inlier_rms_m"],
@@ -286,6 +309,7 @@ def main() -> None:
                         camera2_valid=valid["camera2"],
                         fit_mask=fit_mask, fit_inliers=fit["inliers"],
                         fit_residual_m=fit["residual_m"],
+                        pnp_face_excluded=np.array(args.no_face),
                         R_12=rotation, t_12=translation)
     render_videos(args.recordings, args.out, frames,
                   caches["camera1"]["effective_fps"], sizes,
