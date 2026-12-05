@@ -442,6 +442,42 @@ truth; the 2D motion proxy can understate movement mainly along depth.
 The depth diagnostic also depends on the estimated 3D skeleton and PnP, so it
 is not used to assign still/moving labels.
 
+For a direct four-method comparison on the fresh 2-second pose caches, run:
+
+```bash
+./.venv/bin/python scripts/compare_four_stereo_poses.py --mode continuous
+./.venv/bin/python scripts/compare_four_stereo_poses.py --mode reset
+./.venv/bin/python scripts/compare_four_stereo_poses.py --mode image
+```
+
+This fits one global R,T from all MediaPipe 3D body pairs, one R,T within each
+nonoverlapping 2-second bin, and one R,T per synchronized frame. It also fits
+one global R and unit translation direction from the cached 2D SIFT matches.
+Since essential-matrix stereo cannot determine translation magnitude, the
+SIFT pose uses a single magnitude estimated from the **continuous MediaPipe
+3D** body pairs. That magnitude is frozen for all modes and frames; the SIFT
+pixel-error curve is therefore not independent of MediaPipe 3D.
+
+Each pose sends camera 1's 3D joints into camera 2 and camera 2's 3D joints
+into camera 1, using the same body joints valid in all three inference modes.
+The main score is the mean distance in pixels to the detected 2D joints,
+averaged across both directions for every frame. A secondary score uses each
+3D fit's RANSAC inliers. For SIFT, that subset means joints whose 3D residual
+under the hybrid SIFT pose is at most 0.15 m; SIFT's own RANSAC inliers are
+image **features**, not skeleton joints. The method-specific inlier scores
+select different joints and should not be used as a fair ranking. All scores
+use frames included in fitting, and MediaPipe 2D joints are the reference,
+not anatomical ground truth.
+
+Results are in `outputs/binned_pose/analysis/four_pose_comparison/`: each mode
+has `*_per_frame.csv`, `*_per_bin.csv`, `*_summary.json`, `*_transforms.npz`,
+`*_pixel_error_over_time.png`, and `*_rotation_cosine_over_time.png`. The CSV
+includes each camera's error separately, all-joint and inlier-only means,
+inlier counts, and all six pairwise SO(3) rotation cosines and translation
+direction cosines. Rotation cosine is
+`[trace(Ra @ Rb.T) - 1] / 2`; one means the two fitted rotations agree, not
+that either is the physical camera rotation.
+
 In each diagnostics figure, panels A–G mean: (A) visible 2D body movement,
 (B) angular difference between each bin rotation and the global 2D SIFT
 rotation, (C) angular difference between the SIFT and MediaPipe 3D rotations
