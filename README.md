@@ -424,11 +424,17 @@ bin's rotation angle from the feature-based stereo estimate and the initial
 checkerboard estimate. Those rotations are comparison references, not verified
 ground truth. The `outputs/binned_pose/analysis` folder contains per-bin 3D
 and SIFT CSVs, summary JSONs, named rotation arrays, motion/rotation/quality
-plots, SIFT held-out epipolar plots, and global-versus-bin 3D projection plots
-for both bin durations. `2s_bin_diagnostics.png` also plots the rotation
-differences between continuous, reset, and IMAGE modes, plus their held-out
-pixel-error changes relative to continuous. Pixel errors
-are measured against MediaPipe 2D joints, so they are not anatomical ground
+plots, and SIFT held-out epipolar plots for both bin durations.
+`{2,5}s_global_vs_bin_error.png` is a separate **all-frame, in-sample**
+comparison: it refits one global 3D R,T using every frame and every body joint
+valid in all three modes, and one 3D R,T per bin using that bin's frames and
+the same joint rule. It then scores both on those same frames. Its companion files are
+`{2,5}s_all_frame_projection.csv` and `{2,5}s_all_frame_3d_transforms.npz`.
+These errors describe fit to the available detections, not independent
+generalization or anatomical accuracy. `2s_bin_diagnostics.png` also plots
+the rotation differences between continuous, reset, and IMAGE modes, plus
+their held-out pixel-error changes relative to continuous. Pixel errors are
+measured against MediaPipe 2D joints, so they are not anatomical ground
 truth; the 2D motion proxy can understate movement mainly along depth.
 The depth diagnostic also depends on the estimated 3D skeleton and PnP, so it
 is not used to assign still/moving labels.

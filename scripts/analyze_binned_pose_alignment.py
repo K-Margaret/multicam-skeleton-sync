@@ -244,6 +244,53 @@ def compare_poses(cache: dict, reference: dict, frames: np.ndarray,
     return scores
 
 
+def fit_and_score_all_frames(cache: dict, reference: dict,
+                             mask: np.ndarray, bins: list[tuple[int, int]],
+                             matrices: dict, distortion: dict, *,
+                             threshold_m: float, iterations: int,
+                             mode: str, seconds: int) -> tuple[dict, list[dict], np.ndarray, np.ndarray]:
+    """Refit global/bin 3D R,T using every frame, then score those same frames."""
+    source = cache["camera1_camera_xyz"]
+    target = cache["camera2_camera_xyz"]
+    if mask.sum() < 6:
+        raise ValueError(f"Too few all-frame 3D pairs for {mode}")
+    global_fit = fit_rigid_ransac(source[mask], target[mask],
+                                  threshold_m=threshold_m, iterations=iterations)
+    rotations = np.full((len(bins), 3, 3), np.nan)
+    translations = np.full((len(bins), 3), np.nan)
+    rows = []
+    for index, (start, stop) in enumerate(bins):
+        selected = mask[start:stop]
+        if selected.sum() < 6:
+            raise ValueError(f"Too few all-frame 3D pairs for {mode} bin {index}")
+        fitted = fit_rigid_ransac(source[start:stop][selected],
+                                   target[start:stop][selected],
+                                   threshold_m=threshold_m, iterations=iterations,
+                                   seed=index)
+        rotations[index] = fitted["rotation"]
+        translations[index] = fitted["translation"]
+        scores = compare_poses(cache, reference, np.arange(start, stop), mask,
+                               fitted, global_fit, matrices, distortion)
+        rows.append({
+            "mode": mode, "bin_seconds": seconds, "bin_index": index,
+            "start_frame": start, "stop_frame_exclusive": stop,
+            "frames_fitted_and_scored": stop - start,
+            "joint_pairs_used_for_bin_fit": int(selected.sum()),
+            "bin_ransac_inlier_ratio": float(fitted["inliers"].mean()),
+            "global_all_frame_own_rms_px": scores["global_own_combined_rms_px"],
+            "bin_all_frame_own_rms_px": scores["local_own_combined_rms_px"],
+            "global_all_frame_continuous_reference_rms_px":
+                scores["global_continuous_combined_rms_px"],
+            "bin_all_frame_continuous_reference_rms_px":
+                scores["local_continuous_combined_rms_px"],
+            "camera1_joints_scored": scores["own_camera1_observations"],
+            "camera2_joints_scored": scores["own_camera2_observations"],
+            "global_all_frame_3d_rms_m": scores["global_holdout_3d_rms_m"],
+            "bin_all_frame_3d_rms_m": scores["local_holdout_3d_rms_m"],
+        })
+    return global_fit, rows, rotations, translations
+
+
 def mode_delta(cache: dict, reference: dict, start: int, stop: int,
                mask: np.ndarray) -> dict:
     metrics = {}
@@ -315,6 +362,7 @@ def summarize_rows(rows: list[dict], modes: tuple[str, ...]) -> dict:
 
 def save_figures(out: Path, seconds: int, rows: list[dict],
                  sift_rows: list[dict], transforms: dict,
+                 all_frame_rows: list[dict],
                  bins: list[tuple[int, int]], fps: float) -> None:
     centers = np.array([(start + stop - 1) / (2 * fps) for start, stop in bins])
     continuous = [row for row in rows if row["mode"] == "continuous"]
@@ -422,22 +470,29 @@ def save_figures(out: Path, seconds: int, rows: list[dict],
 
     fig, axes = plt.subplots(3, 1, figsize=(13, 9), sharex=True, sharey=True)
     for axis, mode in zip(axes, MODES):
-        selected = [row for row in rows if row["mode"] == mode]
-        axis.plot(centers, [row["global_own_combined_rms_px"] for row in selected],
-                  marker="o", label="global R,T from MediaPipe 3D", color="#6b7280")
-        axis.plot(centers, [row["local_own_combined_rms_px"] for row in selected],
-                  marker="o", label="bin R,T from MediaPipe 3D", color="#2563eb")
+        selected = [row for row in all_frame_rows if row["mode"] == mode]
+        axis.plot(centers, [row["global_all_frame_own_rms_px"] for row in selected],
+                  marker="o", label="global 3D R,T fitted on all frames", color="#6b7280")
+        axis.plot(centers, [row["bin_all_frame_own_rms_px"] for row in selected],
+                  marker="o", label="bin 3D R,T fitted on all bin frames", color="#2563eb")
         for center, label in zip(centers, labels):
             if label == "still":
                 axis.axvline(center, color="#2563eb", alpha=.14, linewidth=8)
             elif label == "moving":
                 axis.axvline(center, color="#ea580c", alpha=.14, linewidth=8)
-        axis.set_ylabel(f"{mode}\nheld-out RMS (px)")
+        axis.set_ylabel(f"{mode}\nall-frame RMS (px)")
         axis.grid(alpha=.3)
         axis.legend(fontsize=9)
     axes[-1].set_xlabel("Time (s), nonoverlapping bins")
-    fig.suptitle(f"{seconds}s bins: global versus local 3D R,T on held-out frames")
-    fig.tight_layout()
+    fig.suptitle(f"{seconds}s bins: all-frame fit and in-sample cross-projection error")
+    fig.text(.05, .02,
+             "Each bin R,T uses body joints valid in all three modes on every frame of that bin; "
+             "the global R,T uses the same joint rule across every frame. "
+             "Both are scored on the same frames used for fitting.\n"
+             "RMS is the cross-projected 3D joint distance to MediaPipe's own 2D detections, "
+             "combined across both cameras; it is not independent anatomical ground truth.",
+             fontsize=9, va="bottom")
+    fig.tight_layout(rect=(0, .07, 1, .95))
     fig.savefig(out / f"{seconds}s_global_vs_bin_error.png", dpi=160)
     plt.close(fig)
 
@@ -585,8 +640,33 @@ def main() -> None:
                 rows.append(row)
             transforms[mode] = (rotations, translations)
             print(f"Analyzed {seconds}s {mode}: {len(bins)} bins", flush=True)
+        all_frame_rows = []
+        all_frame_arrays = {
+            "bin_start_frames": np.array([start for start, _ in bins]),
+            "bin_stop_frames_exclusive": np.array([stop for _, stop in bins]),
+            "common_body_mask": common_mask,
+        }
+        for mode, cache in modes.items():
+            full_global, mode_rows, full_rotations, full_translations = (
+                fit_and_score_all_frames(
+                    cache, continuous, common_mask, bins, matrices, distortion,
+                    threshold_m=args.threshold_m, iterations=args.ransac_iters,
+                    mode=mode, seconds=seconds))
+            all_frame_rows.extend(mode_rows)
+            all_frame_arrays[f"{mode}_global_all_frame_R_12"] = full_global["rotation"]
+            all_frame_arrays[f"{mode}_global_all_frame_t_12"] = full_global["translation"]
+            all_frame_arrays[f"{mode}_bin_all_frame_R_12"] = full_rotations
+            all_frame_arrays[f"{mode}_bin_all_frame_t_12"] = full_translations
+            print(f"Refit all frames: {seconds}s {mode}", flush=True)
         figure_root = args.out
-        save_figures(figure_root, seconds, rows, sift_rows, transforms, bins, fps)
+        save_figures(figure_root, seconds, rows, sift_rows, transforms,
+                     all_frame_rows, bins, fps)
+        with (args.out / f"{seconds}s_all_frame_projection.csv").open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(all_frame_rows[0]))
+            writer.writeheader()
+            writer.writerows(all_frame_rows)
+        np.savez_compressed(args.out / f"{seconds}s_all_frame_3d_transforms.npz",
+                            **all_frame_arrays)
         csv_path = args.out / f"{seconds}s_bins.csv"
         with csv_path.open("w", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
@@ -651,6 +731,19 @@ def main() -> None:
                    "reference_rotations": {"previous_global_2d_sift": str(args.feature_pose),
                                            "first_frame_board": str(args.board_pose),
                                            "note": "Neither reference is ground-truth camera calibration"},
+                   "all_frame_projection": {
+                       "plot": f"{seconds}s_global_vs_bin_error.png",
+                       "metrics": f"{seconds}s_all_frame_projection.csv",
+                       "transforms": f"{seconds}s_all_frame_3d_transforms.npz",
+                       "protocol": "Global and bin 3D R,T each refit from all valid paired body joints, then scored on those same frames; in-sample error, not independent validation",
+                       "modes": {mode: {
+                           "median_global_rms_px": float(np.median([
+                               row["global_all_frame_own_rms_px"] for row in all_frame_rows
+                               if row["mode"] == mode])),
+                           "median_bin_rms_px": float(np.median([
+                               row["bin_all_frame_own_rms_px"] for row in all_frame_rows
+                               if row["mode"] == mode]))}
+                           for mode in MODES}},
                    "groups": summarize_rows(rows, MODES),
                    "interpretation": "Stillness labels come only from continuous VIDEO 2D joint displacement. Held-out pixel errors use MediaPipe 2D detections, not manually annotated ground truth. The same decoded frames, original frame numbers, intrinsics, 3D RANSAC settings and paired body mask are used in each extraction mode."}
         (args.out / f"{seconds}s_summary.json").write_text(json.dumps(summary, indent=2) + "\n")

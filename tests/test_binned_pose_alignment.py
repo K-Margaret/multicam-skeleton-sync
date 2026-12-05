@@ -8,7 +8,8 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from analyze_binned_pose_alignment import (compare_poses, fit_sift_by_bin,
+from analyze_binned_pose_alignment import (compare_poses, fit_and_score_all_frames,
+                                           fit_sift_by_bin,
                                            quartile_labels, rotation_angle_deg)
 from compare_rotation_stability import rotation_cosine
 from extract_binned_mediapipe import frame_bins
@@ -48,6 +49,15 @@ class BinnedPoseAlignmentTests(unittest.TestCase):
         self.assertLess(scores["local_own_combined_rms_px"], 1e-8)
         self.assertLess(scores["global_own_combined_rms_px"], 1e-8)
         self.assertLess(scores["local_holdout_3d_rms_m"], 1e-8)
+        fitted_global, all_rows, fitted_bins, _ = fit_and_score_all_frames(
+            cache, cache, np.ones((4, 33), bool), [(0, 2), (2, 4)],
+            matrices, distortion, threshold_m=.01, iterations=100,
+            mode="continuous", seconds=2)
+        np.testing.assert_allclose(fitted_global["rotation"], rotation, atol=1e-8)
+        np.testing.assert_allclose(fitted_bins,
+                                   np.broadcast_to(rotation, fitted_bins.shape), atol=1e-8)
+        self.assertEqual([row["frames_fitted_and_scored"] for row in all_rows], [2, 2])
+        self.assertLess(max(row["bin_all_frame_own_rms_px"] for row in all_rows), 1e-8)
 
     def test_sift_bin_pose_uses_training_frames_only(self):
         rng = np.random.default_rng(7)
