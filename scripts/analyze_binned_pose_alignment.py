@@ -1,9 +1,8 @@
-"""Test whether still, nonoverlapping time bins yield stabler stereo 3D fits.
+"""Compare global and binned camera rotations from 2D SIFT and MediaPipe 3D.
 
-RANSAC estimates one camera1-to-camera2 rigid R,T from training frames in
-each bin. One global R,T is fitted from the union of those training frames.
-Both are scored on the same held-out frames and paired body joints. Continuous
-VIDEO, tracker-reset VIDEO, and independent IMAGE detections use a common mask.
+Each method trains on the first 80% of each nonoverlapping bin and validates
+on the final 20%. SIFT uses an essential matrix and gives translation direction
+only; MediaPipe 3D gives rigid metric R,T and cross-projected body pixel errors.
 """
 
 import argparse
@@ -23,7 +22,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from rigid_registration import fit_rigid_ransac  # noqa: E402
 from extract_binned_mediapipe import frame_bins  # noqa: E402
-from estimate_stereo_pose_2d import load_camera_matrices  # noqa: E402
+from estimate_stereo_pose_2d import (  # noqa: E402
+    feature_correspondences, fit_essential_pose, load_camera_matrices,
+    sampson_errors_px,
+)
 
 CAMERAS = ("camera1", "camera2")
 LEG_BONES = ((23, 25), (25, 27), (24, 26), (26, 28))
@@ -39,6 +41,65 @@ def load_cache(path: Path) -> dict:
     if result["fit_mask"].shape != (len(frames), 33):
         raise ValueError(f"Invalid paired joint mask in {path}")
     return result
+
+
+def load_or_extract_sift(cache_path: Path, recordings: Path, frame_count: int,
+                         *, stride: int, width: int, max_features: int,
+                         ratio: float, max_matches_per_frame: int) -> dict:
+    """Share the same decoded SIFT matches across 2s and 5s experiments."""
+    settings = {"frame_count": frame_count, "stride": stride, "width": width,
+                "max_features": max_features, "ratio": ratio,
+                "max_matches_per_frame": max_matches_per_frame}
+    if cache_path.exists():
+        with np.load(cache_path) as data:
+            if all(key in data and data[key].item() == value
+                   for key, value in settings.items()):
+                return {key: data[key].copy() for key in
+                        ("camera1", "camera2", "frame", "descriptor_distance")}
+    pairs = feature_correspondences(
+        recordings, stride=stride, width=width, max_features=max_features,
+        ratio=ratio, max_matches_per_frame=max_matches_per_frame)
+    if np.max(pairs["frame"]) >= frame_count:
+        keep = pairs["frame"] < frame_count
+        pairs = {key: value[keep] for key, value in pairs.items()}
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(cache_path, **pairs, **settings)
+    return pairs
+
+
+def fit_sift_by_bin(pairs: dict, bins: list[tuple[int, int]],
+                    train_frames: np.ndarray, matrices: dict, distortion: dict,
+                    *, threshold_px: float, ransac_iters: int) -> tuple[dict, list[dict]]:
+    """Fit one global and one per-bin 2D SIFT pose on matching training frames."""
+    frame_ids = pairs["frame"]
+    global_selected = train_frames[frame_ids]
+    global_fit = fit_essential_pose(pairs, global_selected, matrices, distortion,
+                                    threshold_px, ransac_iters)
+    global_errors = sampson_errors_px(pairs, global_fit, matrices, distortion)
+    rows = []
+    for index, (start, stop) in enumerate(bins):
+        inside = (frame_ids >= start) & (frame_ids < stop)
+        selected = inside & train_frames[frame_ids]
+        heldout = inside & ~train_frames[frame_ids]
+        if selected.sum() < 8 or heldout.sum() < 8:
+            raise ValueError(f"Too few SIFT matches in {start}:{stop}; "
+                             "reduce --sift-stride")
+        fit = fit_essential_pose(pairs, selected, matrices, distortion,
+                                 threshold_px, ransac_iters)
+        errors = sampson_errors_px(pairs, fit, matrices, distortion)
+        rows.append({
+            "bin_index": index, "start_frame": start, "stop_frame_exclusive": stop,
+            "train_matches": int(selected.sum()), "heldout_matches": int(heldout.sum()),
+            "ransac_inliers": fit["ransac_inliers"],
+            "positive_depth_inliers": fit["positive_depth"],
+            "bin_R_vs_global_2d_sift_R_deg": rotation_angle_deg(
+                fit["rotation"], global_fit["rotation"]),
+            "bin_heldout_sampson_median_px": float(np.median(errors[heldout])),
+            "global_heldout_sampson_median_px": float(np.median(global_errors[heldout])),
+            "bin_heldout_sampson_p90_px": float(np.percentile(errors[heldout], 90)),
+            "R_12": fit["rotation"], "t_unit_12": fit["translation_unit"],
+        })
+    return global_fit, rows
 
 
 def rotation_angle_deg(rotation: np.ndarray, reference: np.ndarray) -> float:
@@ -228,8 +289,9 @@ def summarize_rows(rows: list[dict], modes: tuple[str, ...]) -> dict:
                               for key in ("local_own_combined_rms_px",
                                           "global_own_combined_rms_px",
                                           "local_continuous_combined_rms_px",
-                                          "rotation_to_feature_deg",
-                                          "rotation_to_board_deg",
+                                          "bin_3d_mediapipe_R_vs_global_2d_sift_R_deg",
+                                          "bin_3d_mediapipe_R_vs_bin_2d_sift_R_deg",
+                                          "bin_3d_mediapipe_R_vs_board_R_deg",
                                           "hip_depth_motion_m_per_s",
                                           "leg_bone_between_camera_disagreement_pct",
                                           "leg_bone_deviation_from_camera_median_pct")}
@@ -237,9 +299,11 @@ def summarize_rows(rows: list[dict], modes: tuple[str, ...]) -> dict:
         summary[mode] = {"motion_classes": classes,
                          "median_local_own_rms_px": float(np.median(
                              [row["local_own_combined_rms_px"] for row in subset])),
-                         "median_rotation_to_feature_deg": float(np.median(
-                             [row["rotation_to_feature_deg"] for row in subset]))}
-        for metric in ("local_own_combined_rms_px", "rotation_to_feature_deg",
+                         "median_bin_3d_mediapipe_R_vs_global_2d_sift_R_deg": float(np.median(
+                             [row["bin_3d_mediapipe_R_vs_global_2d_sift_R_deg"]
+                              for row in subset]))}
+        for metric in ("local_own_combined_rms_px",
+                       "bin_3d_mediapipe_R_vs_global_2d_sift_R_deg",
                        "leg_bone_between_camera_disagreement_pct"):
             rho, p = spearmanr([row["body_motion_torso_lengths_per_s"] for row in subset],
                                [row[metric] for row in subset])
@@ -249,43 +313,87 @@ def summarize_rows(rows: list[dict], modes: tuple[str, ...]) -> dict:
 
 
 def save_figures(out: Path, seconds: int, rows: list[dict],
+                 sift_rows: list[dict], transforms: dict,
                  bins: list[tuple[int, int]], fps: float) -> None:
     centers = np.array([(start + stop - 1) / (2 * fps) for start, stop in bins])
     continuous = [row for row in rows if row["mode"] == "continuous"]
     labels = [row["motion_class"] for row in continuous]
     colors = {"still": "#2563eb", "middle": "#9ca3af", "moving": "#ea580c"}
-    fig, axes = plt.subplots(4, 1, figsize=(13, 11), sharex=True)
+    fig, axes = plt.subplots(7, 1, figsize=(14, 17), sharex=True)
     axes[0].bar(centers, [row["body_motion_torso_lengths_per_s"] for row in continuous],
                 width=seconds * .78, color=[colors[label] for label in labels])
     axes[0].set_ylabel("2D body motion\n(torso lengths/s)")
+    mode_colors = {"continuous": "#374151", "reset": "#059669", "image": "#7c3aed"}
     for mode, color in (("continuous", "#374151"), ("reset", "#059669"),
                         ("image", "#7c3aed")):
         selected = [row for row in rows if row["mode"] == mode]
-        axes[1].plot(centers, [row["rotation_to_feature_deg"] for row in selected],
+        axes[1].plot(centers, [row["bin_3d_mediapipe_R_vs_global_2d_sift_R_deg"]
+                               for row in selected], marker="o", color=color,
+                     label=f"{mode} 3D bin R")
+        axes[2].plot(centers, [row["bin_3d_mediapipe_R_vs_bin_2d_sift_R_deg"]
+                               for row in selected], marker="o", color=color,
+                     label=mode)
+        axes[4].plot(centers, [row["local_continuous_combined_rms_px"] for row in selected],
                      marker="o", color=color, label=mode)
-        axes[2].plot(centers, [row["local_continuous_combined_rms_px"] for row in selected],
-                     marker="o", color=color, label=mode)
-        axes[3].plot(centers, [row["leg_bone_between_camera_disagreement_pct"]
+        axes[6].plot(centers, [row["leg_bone_between_camera_disagreement_pct"]
                                for row in selected], marker="o", color=color, label=mode)
-    axes[1].set_ylabel("Bin R vs feature R\n(degrees)")
-    axes[2].set_ylabel("Held-out body RMS\n(common 2D reference, px)")
-    axes[3].set_ylabel("Leg bone disagreement\nbetween cameras (%)")
-    axes[3].set_xlabel("Time (s), nonoverlapping bins")
+    axes[1].plot(centers, [row["bin_R_vs_global_2d_sift_R_deg"] for row in sift_rows],
+                 marker="s", color="#dc2626", linestyle="--", label="2D SIFT bin R")
+    axes[1].set_ylabel("Bin R vs global\n2D SIFT R (degrees)")
+    axes[2].set_ylabel("3D bin R vs 2D\nSIFT bin R (degrees)")
+    continuous_r = transforms["continuous"][0]
+    reset_r = transforms["reset"][0]
+    image_r = transforms["image"][0]
+    for rotation, reference, label, color in (
+            (reset_r, continuous_r, "reset vs continuous", mode_colors["reset"]),
+            (image_r, continuous_r, "IMAGE vs continuous", mode_colors["image"]),
+            (image_r, reset_r, "IMAGE vs reset", "#d97706")):
+        axes[3].plot(centers, [rotation_angle_deg(a, b)
+                               for a, b in zip(rotation, reference)],
+                     marker="o", color=color, label=label)
+    axes[3].set_ylabel("3D mode-to-mode R\ndifference (degrees)")
+    axes[4].set_ylabel("Held-out body RMS\n(common 2D reference, px)")
+    base = np.array([row["local_continuous_combined_rms_px"] for row in continuous])
+    axes[5].axhline(0, color="#374151", linewidth=1)
+    for mode in ("reset", "image"):
+        selected = [row for row in rows if row["mode"] == mode]
+        delta = np.array([row["local_continuous_combined_rms_px"]
+                          for row in selected]) - base
+        axes[5].plot(centers, delta, marker="o", color=mode_colors[mode],
+                     label=f"{mode} minus continuous")
+    axes[5].set_ylabel("Change in held-out\nbody RMS (px)")
+    axes[6].set_ylabel("Leg bone disagreement\nbetween cameras (%)")
+    axes[6].set_xlabel("Time (s), nonoverlapping bins")
     for axis in axes:
         axis.grid(alpha=.3)
-    axes[1].legend(ncol=3, fontsize=9)
-    fig.suptitle(f"{seconds}s bins: motion, rotation and skeleton quality")
+    for index in (1, 2, 3, 4, 5):
+        axes[index].legend(ncol=2, fontsize=8)
+    fig.suptitle(f"{seconds}s bins: SIFT/MediaPipe rotations and inference-mode differences")
     fig.tight_layout()
     fig.savefig(out / f"{seconds}s_bin_diagnostics.png", dpi=160)
+    plt.close(fig)
+
+    fig, axis = plt.subplots(figsize=(13, 4))
+    axis.plot(centers, [row["bin_heldout_sampson_median_px"] for row in sift_rows],
+              marker="o", label="bin R from 2D SIFT", color="#dc2626")
+    axis.plot(centers, [row["global_heldout_sampson_median_px"] for row in sift_rows],
+              marker="o", label="global R from 2D SIFT", color="#374151")
+    axis.set(xlabel="Time (s), nonoverlapping bins",
+             ylabel="Held-out SIFT median Sampson error (px)",
+             title=f"{seconds}s bins: 2D feature geometry on unseen frames")
+    axis.grid(alpha=.3)
+    axis.legend()
+    fig.tight_layout()
+    fig.savefig(out / f"{seconds}s_sift_heldout_epipolar.png", dpi=160)
     plt.close(fig)
 
     fig, axes = plt.subplots(3, 1, figsize=(13, 9), sharex=True, sharey=True)
     for axis, mode in zip(axes, MODES):
         selected = [row for row in rows if row["mode"] == mode]
         axis.plot(centers, [row["global_own_combined_rms_px"] for row in selected],
-                  marker="o", label="one global R,T", color="#6b7280")
+                  marker="o", label="global R,T from MediaPipe 3D", color="#6b7280")
         axis.plot(centers, [row["local_own_combined_rms_px"] for row in selected],
-                  marker="o", label="one R,T per bin", color="#2563eb")
+                  marker="o", label="bin R,T from MediaPipe 3D", color="#2563eb")
         for center, label in zip(centers, labels):
             if label == "still":
                 axis.axvline(center, color="#2563eb", alpha=.14, linewidth=8)
@@ -307,8 +415,19 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=ROOT / "outputs/binned_pose/analysis")
     parser.add_argument("--calibration", type=Path,
                         default=ROOT / "outputs/video_camera_calibration")
+    parser.add_argument("--recordings", type=Path, default=ROOT / "assets/recordings")
     parser.add_argument("--feature-pose", type=Path,
-                        default=ROOT / "outputs/stereo_pose_2d/features_R_12.npy")
+                        default=ROOT / "outputs/stereo_pose_2d/features_R_12.npy",
+                        help="Previous global 2D SIFT R, reported for comparison")
+    parser.add_argument("--sift-cache", type=Path,
+                        default=ROOT / "outputs/binned_pose/sift_pairs_stride8.npz")
+    parser.add_argument("--sift-stride", type=int, default=8)
+    parser.add_argument("--sift-width", type=int, default=1280)
+    parser.add_argument("--sift-max-features", type=int, default=2000)
+    parser.add_argument("--sift-max-matches-per-frame", type=int, default=300)
+    parser.add_argument("--sift-knn-ratio", type=float, default=.75)
+    parser.add_argument("--sift-threshold-px", type=float, default=3.)
+    parser.add_argument("--sift-ransac-iters", type=int, default=3000)
     parser.add_argument("--board-pose", type=Path,
                         default=ROOT.parent / "final_proj/outputs/all_frames_stereo/all_frames_joints.npz")
     parser.add_argument("--camera2-calibration-width", type=int, default=1214)
@@ -317,7 +436,12 @@ def main() -> None:
     parser.add_argument("--ransac-iters", type=int, default=2000)
     parser.add_argument("--holdout-fraction", type=float, default=.2)
     args = parser.parse_args()
-    if args.threshold_m <= 0 or args.ransac_iters < 1 or not 0 < args.holdout_fraction < .5:
+    if (args.threshold_m <= 0 or args.ransac_iters < 1
+            or not 0 < args.holdout_fraction < .5 or args.sift_stride < 1
+            or args.sift_width < 16 or args.sift_max_features < 8
+            or args.sift_max_matches_per_frame < 8
+            or not 0 < args.sift_knn_ratio < 1
+            or args.sift_threshold_px <= 0 or args.sift_ransac_iters < 1):
         parser.error("Invalid RANSAC or holdout settings")
     continuous = load_cache(args.cache / "continuous_pose.npz")
     image = load_cache(args.cache / "image_pose.npz")
@@ -327,12 +451,17 @@ def main() -> None:
         raise ValueError("IMAGE and VIDEO caches have different frames")
     body_motion, leg_motion = motion_series(continuous)
     hip_depth_motion = hip_depth_motion_series(continuous)
-    feature_r = np.load(args.feature_pose)
+    previous_global_2d_sift_r = np.load(args.feature_pose)
     with np.load(args.board_pose) as data:
         board_r = data["R_12"]
     matrices, distortion = load_camera_matrices(args.calibration,
                                                  args.camera2_calibration_width,
                                                  args.camera2_video_width)
+    sift_pairs = load_or_extract_sift(
+        args.sift_cache, args.recordings, frame_count,
+        stride=args.sift_stride, width=args.sift_width,
+        max_features=args.sift_max_features, ratio=args.sift_knn_ratio,
+        max_matches_per_frame=args.sift_max_matches_per_frame)
     args.out.mkdir(parents=True, exist_ok=True)
     for seconds in (2, 5):
         reset = load_cache(args.cache / f"reset_{seconds}s_pose.npz")
@@ -353,6 +482,15 @@ def main() -> None:
             held = max(1, int(np.ceil((stop - start) * args.holdout_fraction)))
             train[start:stop - held] = True
             holdouts.append(np.arange(stop - held, stop))
+        global_sift_fit, sift_rows = fit_sift_by_bin(
+            sift_pairs, bins, train, matrices, distortion,
+            threshold_px=args.sift_threshold_px,
+            ransac_iters=args.sift_ransac_iters)
+        for sift_row in sift_rows:
+            sift_row["bin_R_vs_previous_global_2d_sift_R_deg"] = rotation_angle_deg(
+                sift_row["R_12"], previous_global_2d_sift_r)
+            sift_row["bin_R_vs_board_R_deg"] = rotation_angle_deg(
+                sift_row["R_12"], board_r)
         rows = []
         transforms = {}
         global_fits = {}
@@ -393,12 +531,16 @@ def main() -> None:
                     "training_joint_pairs": int(len(source)),
                     "heldout_joint_pairs": int(common_mask[test_frames].sum()),
                     "ransac_inlier_ratio": float(fitted["inliers"].mean()),
-                    "rotation_to_feature_deg": rotation_angle_deg(
-                        fitted["rotation"], feature_r),
-                    "rotation_to_board_deg": rotation_angle_deg(
+                    "bin_3d_mediapipe_R_vs_global_2d_sift_R_deg": rotation_angle_deg(
+                        fitted["rotation"], global_sift_fit["rotation"]),
+                    "bin_3d_mediapipe_R_vs_bin_2d_sift_R_deg": rotation_angle_deg(
+                        fitted["rotation"], sift_rows[index]["R_12"]),
+                    "bin_3d_mediapipe_R_vs_board_R_deg": rotation_angle_deg(
                         fitted["rotation"], board_r),
-                    "rotation_to_mode_global_deg": rotation_angle_deg(
+                    "bin_3d_mediapipe_R_vs_global_3d_mediapipe_R_deg": rotation_angle_deg(
                         fitted["rotation"], global_fits[mode]["rotation"]),
+                    "global_3d_mediapipe_R_vs_global_2d_sift_R_deg": rotation_angle_deg(
+                        global_fits[mode]["rotation"], global_sift_fit["rotation"]),
                     "camera1_pnp_mean_px": float(np.nanmean(
                         cache["camera1_pnp_error_px"][start:stop])),
                     "camera2_pnp_mean_px": float(np.nanmean(
@@ -411,12 +553,18 @@ def main() -> None:
             transforms[mode] = (rotations, translations)
             print(f"Analyzed {seconds}s {mode}: {len(bins)} bins", flush=True)
         figure_root = args.out
-        save_figures(figure_root, seconds, rows, bins, fps)
+        save_figures(figure_root, seconds, rows, sift_rows, transforms, bins, fps)
         csv_path = args.out / f"{seconds}s_bins.csv"
         with csv_path.open("w", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
             writer.writeheader()
             writer.writerows(rows)
+        sift_csv_path = args.out / f"{seconds}s_sift_bins.csv"
+        with sift_csv_path.open("w", newline="") as stream:
+            fieldnames = [key for key in sift_rows[0] if key not in ("R_12", "t_unit_12")]
+            writer = csv.DictWriter(stream, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows({key: row[key] for key in fieldnames} for row in sift_rows)
         transform_arrays = {"bin_start_frames": np.array([start for start, _ in bins]),
                             "bin_stop_frames_exclusive": np.array([stop for _, stop in bins]),
                             "common_body_mask": common_mask}
@@ -425,6 +573,14 @@ def main() -> None:
             transform_arrays[f"{mode}_t_12_by_bin"] = translations
             transform_arrays[f"{mode}_global_R_12"] = global_fits[mode]["rotation"]
             transform_arrays[f"{mode}_global_t_12"] = global_fits[mode]["translation"]
+            transform_arrays[f"{mode}_bin_3d_mediapipe_R_12"] = rotations
+            transform_arrays[f"{mode}_global_3d_mediapipe_R_12"] = global_fits[mode]["rotation"]
+        transform_arrays["bin_2d_sift_R_12"] = np.stack(
+            [row["R_12"] for row in sift_rows])
+        transform_arrays["bin_2d_sift_t_unit_12"] = np.stack(
+            [row["t_unit_12"] for row in sift_rows])
+        transform_arrays["global_2d_sift_R_12"] = global_sift_fit["rotation"]
+        transform_arrays["global_2d_sift_t_unit_12"] = global_sift_fit["translation_unit"]
         np.savez_compressed(args.out / f"{seconds}s_bin_transforms.npz", **transform_arrays)
         summary = {"bin_seconds": seconds, "fps": fps, "frames": frame_count,
                    "bins": len(bins), "last_bin_frames": bins[-1][1] - bins[-1][0],
@@ -436,7 +592,30 @@ def main() -> None:
                            "holdout_fraction": args.holdout_fraction,
                            "holdout_policy": "final contiguous fraction of each bin",
                            "training_joint_mask": "intersection of continuous VIDEO, reset VIDEO and IMAGE valid body joints"},
-                   "reference_rotations": {"feature_based_2d": str(args.feature_pose),
+                   "rotation_names": {
+                       "global_2d_sift_R": "One essential-matrix R from all SIFT training frames",
+                       "bin_2d_sift_R": "One essential-matrix R from SIFT training frames in each bin",
+                       "global_3d_mediapipe_R": "One rigid R from all paired 3D skeleton training frames, per inference mode",
+                       "bin_3d_mediapipe_R": "One rigid R from paired 3D skeleton training frames in each bin, per inference mode"},
+                   "sift": {"sample_stride_frames": args.sift_stride,
+                            "sample_width_px": args.sift_width,
+                            "knn_ratio": args.sift_knn_ratio,
+                            "ransac_threshold_px": args.sift_threshold_px,
+                            "ransac_iterations": args.sift_ransac_iters,
+                            "global_2d_sift_R_vs_previous_global_deg": rotation_angle_deg(
+                                global_sift_fit["rotation"], previous_global_2d_sift_r),
+                            "global_2d_sift_R_vs_board_deg": rotation_angle_deg(
+                                global_sift_fit["rotation"], board_r),
+                            "bin_motion_classes": {label: {
+                                "bins": int(sum(labels[index] == label for index in range(len(bins)))),
+                                "median_bin_R_vs_global_2d_sift_R_deg": float(np.median([
+                                    sift_rows[index]["bin_R_vs_global_2d_sift_R_deg"]
+                                    for index in range(len(bins)) if labels[index] == label])),
+                                "median_bin_heldout_sampson_px": float(np.median([
+                                    sift_rows[index]["bin_heldout_sampson_median_px"]
+                                    for index in range(len(bins)) if labels[index] == label]))}
+                                for label in ("still", "middle", "moving")}},
+                   "reference_rotations": {"previous_global_2d_sift": str(args.feature_pose),
                                            "first_frame_board": str(args.board_pose),
                                            "note": "Neither reference is ground-truth camera calibration"},
                    "groups": summarize_rows(rows, MODES),

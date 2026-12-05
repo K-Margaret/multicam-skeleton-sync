@@ -378,7 +378,10 @@ To test whether movement and unstable MediaPipe 3D joints distort the single
 camera-to-camera rotation, rerun pose detection on every original frame in
 three modes: one continuous VIDEO tracker per camera, a fresh VIDEO tracker
 at each bin boundary, and independent IMAGE detections (no temporal tracker).
-Then fit rigid 3D `R_12,t_12` separately in each bin and once across all bins:
+Then compare four clearly named camera rotations: **global R from 2D SIFT**
+(the feature-based stereo idea), **bin R from 2D SIFT**, **global R from
+MediaPipe 3D skeletons**, and **bin R from MediaPipe 3D skeletons**. The two
+MediaPipe 3D estimates are made separately for each inference mode.
 
 ```bash
 ./.venv/bin/python scripts/extract_binned_mediapipe.py --mode continuous
@@ -389,13 +392,28 @@ Then fit rigid 3D `R_12,t_12` separately in each bin and once across all bins:
 ```
 
 Bins have no overlap; the final bin may be shorter. The experiment uses the
-same decoded frames, 640-pixel inference width, intrinsics, and corresponding
-body joints 11–32 in all modes. Per-camera PnP places the hip-centered
-MediaPipe world joints into camera coordinates. Within each bin, RANSAC fits
-`R_12,t_12` to the first 80% of frames and scores cross-projection to both
-cameras on the final 20%. A global RANSAC fit uses the union of the bin
-training frames and is evaluated on those same held-out frames. Only body
-joints valid in all three inference modes enter either fit or comparison.
+same decoded frames, 640-pixel MediaPipe inference width, intrinsics, and
+corresponding body joints 11–32 in all three MediaPipe modes. Per-camera PnP
+places the hip-centered MediaPipe world joints into camera coordinates. Within
+each bin, rigid RANSAC fits 3D `R_12,t_12` to the first 80% of frames and
+scores cross-projection to both cameras on the final 20%. A global 3D RANSAC
+fit uses the union of the bin training frames and is evaluated on those same
+held-out frames. Only body joints valid in all three inference modes enter
+either 3D fit or comparison.
+
+For 2D SIFT, frames are sampled every eight original frames at 1280-pixel
+width. The existing symmetric k=2 nearest-neighbor and 0.75 ratio rule forms
+feature pairs. Calibrated essential-matrix RANSAC and `recoverPose` fit one
+global SIFT R from the union of training frames and one SIFT R per bin from
+that bin's training frames. Median Sampson error is measured on the held-out
+SIFT matches in the final 20% of each bin. 2D SIFT determines translation
+direction but not metric distance, so a SIFT R alone has no cross-projected
+body RMS in pixels. The SIFT rotations are compared with the 3D skeleton
+rotations by their relative angle in degrees. The 2-second and 5-second
+experiments have different held-out frame sets, so each has its own global
+2D SIFT and global 3D MediaPipe training fit. The earlier global 2D SIFT
+result sampled every 24 frames; its angle from each new training fit is
+recorded in the summary JSON.
 
 The still/moving labels use the bottom/top quartile of median 2D body-joint
 displacement per bin, normalized by torso length; they do not depend on the
@@ -404,9 +422,12 @@ disagreement, PnP-derived hip-depth motion, tracker-reset changes in 2D and
 world coordinates, and each
 bin's rotation angle from the feature-based stereo estimate and the initial
 checkerboard estimate. Those rotations are comparison references, not verified
-ground truth. The `outputs/binned_pose/analysis` folder contains per-bin CSVs,
-summary JSONs, `R_12,t_12` arrays, motion/rotation/quality plots, and
-global-versus-bin held-out error plots for both bin durations. Pixel errors
+ground truth. The `outputs/binned_pose/analysis` folder contains per-bin 3D
+and SIFT CSVs, summary JSONs, named rotation arrays, motion/rotation/quality
+plots, SIFT held-out epipolar plots, and global-versus-bin 3D projection plots
+for both bin durations. `2s_bin_diagnostics.png` also plots the rotation
+differences between continuous, reset, and IMAGE modes, plus their held-out
+pixel-error changes relative to continuous. Pixel errors
 are measured against MediaPipe 2D joints, so they are not anatomical ground
 truth; the 2D motion proxy can understate movement mainly along depth.
 The depth diagnostic also depends on the estimated 3D skeleton and PnP, so it

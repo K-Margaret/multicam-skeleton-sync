@@ -8,7 +8,8 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from analyze_binned_pose_alignment import compare_poses, quartile_labels
+from analyze_binned_pose_alignment import (compare_poses, fit_sift_by_bin,
+                                           quartile_labels, rotation_angle_deg)
 from extract_binned_mediapipe import frame_bins
 
 
@@ -41,6 +42,37 @@ class BinnedPoseAlignmentTests(unittest.TestCase):
         self.assertLess(scores["local_own_combined_rms_px"], 1e-8)
         self.assertLess(scores["global_own_combined_rms_px"], 1e-8)
         self.assertLess(scores["local_holdout_3d_rms_m"], 1e-8)
+
+    def test_sift_bin_pose_uses_training_frames_only(self):
+        rng = np.random.default_rng(7)
+        rotation, _ = cv2.Rodrigues(np.array([.03, -.12, .02]))
+        translation = np.array([.5, .02, .08])
+        matrix = np.array([[900., 0., 640.], [0., 900., 360.], [0., 0., 1.]])
+        matrices = {camera: matrix for camera in ("camera1", "camera2")}
+        distortion = {camera: np.zeros(5) for camera in matrices}
+        first, second, frame_ids = [], [], []
+        for frame in range(0, 96, 8):
+            xyz = rng.uniform([-1., -1., 3.], [1., 1., 6.], (40, 3))
+            other = xyz @ rotation.T + translation
+            first.append(cv2.projectPoints(xyz, np.zeros(3), np.zeros(3),
+                                            matrix, np.zeros(5))[0].reshape(-1, 2))
+            second.append(cv2.projectPoints(other, np.zeros(3), np.zeros(3),
+                                             matrix, np.zeros(5))[0].reshape(-1, 2))
+            frame_ids.extend([frame] * len(xyz))
+        pairs = {"camera1": np.concatenate(first), "camera2": np.concatenate(second),
+                 "frame": np.array(frame_ids)}
+        train = np.zeros(96, bool)
+        train[:38] = True
+        train[48:86] = True
+        global_fit, rows = fit_sift_by_bin(
+            pairs, [(0, 48), (48, 96)], train, matrices, distortion,
+            threshold_px=1., ransac_iters=300)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([row["heldout_matches"] for row in rows], [40, 40])
+        for row in rows:
+            self.assertLess(rotation_angle_deg(row["R_12"], rotation), 1.)
+            self.assertLess(row["bin_heldout_sampson_median_px"], 1.)
+        self.assertLess(rotation_angle_deg(global_fit["rotation"], rotation), 1.)
 
 
 if __name__ == "__main__":
