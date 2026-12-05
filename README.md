@@ -431,7 +431,10 @@ valid in all three modes, and one 3D R,T per bin using that bin's frames and
 the same joint rule. It then scores both on those same frames. Its companion files are
 `{2,5}s_all_frame_projection.csv` and `{2,5}s_all_frame_3d_transforms.npz`.
 These errors describe fit to the available detections, not independent
-generalization or anatomical accuracy. `2s_bin_diagnostics.png` also plots
+generalization or anatomical accuracy. In these figures, gray is the global
+MediaPipe 3D fit, blue is the per-bin MediaPipe 3D fit, and pale orange/blue
+background bands mark bins with the most/least observed 2D movement. SIFT is
+not used for either error curve. `2s_bin_diagnostics.png` also plots
 the rotation differences between continuous, reset, and IMAGE modes, plus
 their held-out pixel-error changes relative to continuous. Pixel errors are
 measured against MediaPipe 2D joints, so they are not anatomical ground

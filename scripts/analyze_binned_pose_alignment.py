@@ -472,24 +472,29 @@ def save_figures(out: Path, seconds: int, rows: list[dict],
     for axis, mode in zip(axes, MODES):
         selected = [row for row in all_frame_rows if row["mode"] == mode]
         axis.plot(centers, [row["global_all_frame_own_rms_px"] for row in selected],
-                  marker="o", label="global 3D R,T fitted on all frames", color="#6b7280")
+                  marker="o", label="gray: global 3D R,T (all frames)", color="#6b7280")
         axis.plot(centers, [row["bin_all_frame_own_rms_px"] for row in selected],
-                  marker="o", label="bin 3D R,T fitted on all bin frames", color="#2563eb")
-        for center, label in zip(centers, labels):
+                  marker="o", label="blue: 3D R,T fitted in each bin", color="#2563eb")
+        for (start, stop), label in zip(bins, labels):
             if label == "still":
-                axis.axvline(center, color="#2563eb", alpha=.14, linewidth=8)
+                axis.axvspan(start / fps, stop / fps, color="#2563eb", alpha=.08)
             elif label == "moving":
-                axis.axvline(center, color="#ea580c", alpha=.14, linewidth=8)
+                axis.axvspan(start / fps, stop / fps, color="#ea580c", alpha=.08)
         axis.set_ylabel(f"{mode}\nall-frame RMS (px)")
         axis.grid(alpha=.3)
-        axis.legend(fontsize=9)
+        axis.legend(handles=[*axis.get_lines(),
+                             Patch(facecolor="#2563eb", alpha=.22,
+                                   label="blue shading: low 2D movement"),
+                             Patch(facecolor="#ea580c", alpha=.22,
+                                   label="orange shading: high 2D movement")],
+                    ncol=2, fontsize=8)
     axes[-1].set_xlabel("Time (s), nonoverlapping bins")
-    fig.suptitle(f"{seconds}s bins: all-frame fit and in-sample cross-projection error")
+    fig.suptitle(f"{seconds}s bins: MediaPipe 3D skeleton fits, all-frame in-sample error")
     fig.text(.05, .02,
              "Each bin R,T uses body joints valid in all three modes on every frame of that bin; "
              "the global R,T uses the same joint rule across every frame. "
              "Both are scored on the same frames used for fitting.\n"
-             "RMS is the cross-projected 3D joint distance to MediaPipe's own 2D detections, "
+             "SIFT does not fit either curve. RMS is the cross-projected 3D joint distance to MediaPipe's own 2D detections, "
              "combined across both cameras; it is not independent anatomical ground truth.",
              fontsize=9, va="bottom")
     fig.tight_layout(rect=(0, .07, 1, .95))
