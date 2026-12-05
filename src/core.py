@@ -195,6 +195,9 @@ def extract_all_poses(
     step=None,
     target_width=640,
     max_frames=None,
+    start_frame=0,
+    stop_frame=None,
+    independent_images=False,
 ):
     """
     Runs MediaPipe on a video with optional FPS downsampling and frame resizing.
@@ -205,6 +208,9 @@ def extract_all_poses(
     - target_width: Downscales wide frames before inference while keeping aspect ratio
                     (normalized [0, 1] landmarks stay identical). Set None to disable.
     - max_frames: Stop after reading this many original video frames.
+    - start_frame, stop_frame: Half-open original-frame interval. A new VIDEO
+      landmarker for each interval resets its tracker at the interval start.
+    - independent_images: Use an IMAGE-mode landmarker on each decoded frame.
 
     Returns a dict with 2D landmarks, 3D world landmarks (keyed by original frame index),
     and video metadata needed for camera-coordinate transforms.
@@ -212,6 +218,11 @@ def extract_all_poses(
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise ValueError(f"Could not open video at {video_path}")
+    if start_frame < 0 or (stop_frame is not None and stop_frame <= start_frame):
+        cap.release()
+        raise ValueError("Invalid half-open frame interval")
+    if start_frame:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
 
     orig_fps = cap.get(cv2.CAP_PROP_FPS)
     if orig_fps <= 0:
@@ -233,7 +244,7 @@ def extract_all_poses(
 
     landmarks_2d = {}
     landmarks_world = {}
-    frame_idx = 0
+    frame_idx = start_frame
     processed_count = 0
     last_timestamp_ms = -1
 
@@ -245,6 +256,8 @@ def extract_all_poses(
 
     while cap.isOpened():
         if max_frames is not None and frame_idx >= max_frames:
+            break
+        if stop_frame is not None and frame_idx >= stop_frame:
             break
 
         # Advance stream without decoding pixels on skipped frames
@@ -262,11 +275,13 @@ def extract_all_poses(
             image_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=image_rgb)
 
-            # Real monotonic timestamp in ms for MediaPipe VIDEO tracking
-            timestamp_ms = max(last_timestamp_ms + 1, int(frame_idx * 1000.0 / orig_fps))
-            last_timestamp_ms = timestamp_ms
-
-            detection_result = landmarker.detect_for_video(mp_image, timestamp_ms)
+            if independent_images:
+                detection_result = landmarker.detect(mp_image)
+            else:
+                # Real monotonic timestamp in ms for MediaPipe VIDEO tracking.
+                timestamp_ms = max(last_timestamp_ms + 1, int(frame_idx * 1000.0 / orig_fps))
+                last_timestamp_ms = timestamp_ms
+                detection_result = landmarker.detect_for_video(mp_image, timestamp_ms)
 
             if detection_result.pose_landmarks:
                 landmarks_2d[frame_idx] = [
@@ -293,7 +308,7 @@ def extract_all_poses(
     cap.release()
     detected_count = sum(1 for v in landmarks_2d.values() if v is not None)
     print(
-        f"Done. Read {frame_idx} frames, ran MediaPipe on {processed_count} frames "
+        f"Done. Read {frame_idx - start_frame} frames, ran MediaPipe on {processed_count} frames "
         f"(pose detected in {detected_count})."
     )
 

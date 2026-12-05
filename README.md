@@ -371,3 +371,43 @@ relative to the global 3D pose. `projection_comparison.npz` and
 are in-sample because the 3D baseline, per-frame fits and translation scale
 fits use the evaluated frames. Per-frame camera poses are an error-fitting
 diagnostic, not one static camera calibration.
+
+### Nonoverlapping 2-second and 5-second motion bins
+
+To test whether movement and unstable MediaPipe 3D joints distort the single
+camera-to-camera rotation, rerun pose detection on every original frame in
+three modes: one continuous VIDEO tracker per camera, a fresh VIDEO tracker
+at each bin boundary, and independent IMAGE detections (no temporal tracker).
+Then fit rigid 3D `R_12,t_12` separately in each bin and once across all bins:
+
+```bash
+./.venv/bin/python scripts/extract_binned_mediapipe.py --mode continuous
+./.venv/bin/python scripts/extract_binned_mediapipe.py --mode reset --bin-seconds 2
+./.venv/bin/python scripts/extract_binned_mediapipe.py --mode reset --bin-seconds 5
+./.venv/bin/python scripts/extract_binned_mediapipe.py --mode image
+./.venv/bin/python scripts/analyze_binned_pose_alignment.py
+```
+
+Bins have no overlap; the final bin may be shorter. The experiment uses the
+same decoded frames, 640-pixel inference width, intrinsics, and corresponding
+body joints 11–32 in all modes. Per-camera PnP places the hip-centered
+MediaPipe world joints into camera coordinates. Within each bin, RANSAC fits
+`R_12,t_12` to the first 80% of frames and scores cross-projection to both
+cameras on the final 20%. A global RANSAC fit uses the union of the bin
+training frames and is evaluated on those same held-out frames. Only body
+joints valid in all three inference modes enter either fit or comparison.
+
+The still/moving labels use the bottom/top quartile of median 2D body-joint
+displacement per bin, normalized by torso length; they do not depend on the
+estimated 3D poses. The analysis also records camera-to-camera leg-bone length
+disagreement, PnP-derived hip-depth motion, tracker-reset changes in 2D and
+world coordinates, and each
+bin's rotation angle from the feature-based stereo estimate and the initial
+checkerboard estimate. Those rotations are comparison references, not verified
+ground truth. The `outputs/binned_pose/analysis` folder contains per-bin CSVs,
+summary JSONs, `R_12,t_12` arrays, motion/rotation/quality plots, and
+global-versus-bin held-out error plots for both bin durations. Pixel errors
+are measured against MediaPipe 2D joints, so they are not anatomical ground
+truth; the 2D motion proxy can understate movement mainly along depth.
+The depth diagnostic also depends on the estimated 3D skeleton and PnP, so it
+is not used to assign still/moving labels.
