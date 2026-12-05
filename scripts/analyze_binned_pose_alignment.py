@@ -15,6 +15,7 @@ import cv2
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.patches import Patch
 import numpy as np
 from scipy.stats import spearmanr
 
@@ -319,40 +320,61 @@ def save_figures(out: Path, seconds: int, rows: list[dict],
     continuous = [row for row in rows if row["mode"] == "continuous"]
     labels = [row["motion_class"] for row in continuous]
     colors = {"still": "#2563eb", "middle": "#9ca3af", "moving": "#ea580c"}
-    fig, axes = plt.subplots(7, 1, figsize=(14, 17), sharex=True)
+    fig, axes = plt.subplots(7, 1, figsize=(15, 21), sharex=True)
     axes[0].bar(centers, [row["body_motion_torso_lengths_per_s"] for row in continuous],
                 width=seconds * .78, color=[colors[label] for label in labels])
-    axes[0].set_ylabel("2D body motion\n(torso lengths/s)")
+    axes[0].set_title("A. How much the detected body moves in the image", loc="left")
+    axes[0].set_ylabel("Movement\n(torso lengths/s)")
+    axes[0].legend(handles=[Patch(color=colors[name], label=meaning) for name, meaning in
+                            (("still", "least 2D movement"),
+                             ("middle", "middle"),
+                             ("moving", "most 2D movement"))],
+                   ncol=3, fontsize=8)
     mode_colors = {"continuous": "#374151", "reset": "#059669", "image": "#7c3aed"}
+    mode_labels = {"continuous": "continuous VIDEO tracker",
+                   "reset": "VIDEO tracker restarted each bin",
+                   "image": "independent IMAGE detection"}
     for mode, color in (("continuous", "#374151"), ("reset", "#059669"),
                         ("image", "#7c3aed")):
         selected = [row for row in rows if row["mode"] == mode]
         axes[1].plot(centers, [row["bin_3d_mediapipe_R_vs_global_2d_sift_R_deg"]
                                for row in selected], marker="o", color=color,
-                     label=f"{mode} 3D bin R")
+                     label=f"3D joints: {mode_labels[mode]}")
         axes[2].plot(centers, [row["bin_3d_mediapipe_R_vs_bin_2d_sift_R_deg"]
                                for row in selected], marker="o", color=color,
-                     label=mode)
+                     label=mode_labels[mode])
         axes[4].plot(centers, [row["local_continuous_combined_rms_px"] for row in selected],
-                     marker="o", color=color, label=mode)
+                     marker="o", color=color, label=mode_labels[mode])
         axes[6].plot(centers, [row["leg_bone_between_camera_disagreement_pct"]
-                               for row in selected], marker="o", color=color, label=mode)
+                               for row in selected], marker="o", color=color,
+                     label=mode_labels[mode])
     axes[1].plot(centers, [row["bin_R_vs_global_2d_sift_R_deg"] for row in sift_rows],
-                 marker="s", color="#dc2626", linestyle="--", label="2D SIFT bin R")
-    axes[1].set_ylabel("Bin R vs global\n2D SIFT R (degrees)")
-    axes[2].set_ylabel("3D bin R vs 2D\nSIFT bin R (degrees)")
+                 marker="s", color="#dc2626", linestyle="--",
+                 label="2D SIFT features: rotation from this bin")
+    axes[1].set_title("B. How different is each bin's rotation from the global 2D SIFT rotation?",
+                      loc="left")
+    axes[1].set_ylabel("Angular difference\n(degrees)")
+    axes[2].set_title("C. Same bin: how different are the 3D-joint and 2D-SIFT rotations?",
+                      loc="left")
+    axes[2].set_ylabel("Angular difference\n(degrees)")
     continuous_r = transforms["continuous"][0]
     reset_r = transforms["reset"][0]
     image_r = transforms["image"][0]
     for rotation, reference, label, color in (
-            (reset_r, continuous_r, "reset vs continuous", mode_colors["reset"]),
-            (image_r, continuous_r, "IMAGE vs continuous", mode_colors["image"]),
-            (image_r, reset_r, "IMAGE vs reset", "#d97706")):
+            (reset_r, continuous_r, "restarted VIDEO vs continuous VIDEO",
+             mode_colors["reset"]),
+            (image_r, continuous_r, "independent IMAGE vs continuous VIDEO",
+             mode_colors["image"]),
+            (image_r, reset_r, "independent IMAGE vs restarted VIDEO", "#d97706")):
         axes[3].plot(centers, [rotation_angle_deg(a, b)
                                for a, b in zip(rotation, reference)],
                      marker="o", color=color, label=label)
-    axes[3].set_ylabel("3D mode-to-mode R\ndifference (degrees)")
-    axes[4].set_ylabel("Held-out body RMS\n(common 2D reference, px)")
+    axes[3].set_title("D. How much does the MediaPipe mode change the 3D rotation?",
+                      loc="left")
+    axes[3].set_ylabel("Angular difference\n(degrees)")
+    axes[4].set_title("E. Cross-camera projection: how far do 3D joints miss the detected 2D joints?",
+                      loc="left")
+    axes[4].set_ylabel("RMS pixel error\n(lower is better)")
     base = np.array([row["local_continuous_combined_rms_px"] for row in continuous])
     axes[5].axhline(0, color="#374151", linewidth=1)
     for mode in ("reset", "image"):
@@ -360,16 +382,27 @@ def save_figures(out: Path, seconds: int, rows: list[dict],
         delta = np.array([row["local_continuous_combined_rms_px"]
                           for row in selected]) - base
         axes[5].plot(centers, delta, marker="o", color=mode_colors[mode],
-                     label=f"{mode} minus continuous")
-    axes[5].set_ylabel("Change in held-out\nbody RMS (px)")
-    axes[6].set_ylabel("Leg bone disagreement\nbetween cameras (%)")
-    axes[6].set_xlabel("Time (s), nonoverlapping bins")
+                     label=f"{mode_labels[mode]} minus continuous VIDEO")
+    axes[5].set_title("F. Change in projection error relative to continuous VIDEO",
+                      loc="left")
+    axes[5].set_ylabel("Pixel-error change\n(negative is better)")
+    axes[6].set_title("G. How different are the estimated leg-bone lengths between cameras?",
+                      loc="left")
+    axes[6].set_ylabel("Median difference\n(percent)")
+    axes[6].set_xlabel(f"Video time (seconds); each point covers one nonoverlapping {seconds}s bin")
     for axis in axes:
         axis.grid(alpha=.3)
     for index in (1, 2, 3, 4, 5):
-        axes[index].legend(ncol=2, fontsize=8)
-    fig.suptitle(f"{seconds}s bins: SIFT/MediaPipe rotations and inference-mode differences")
-    fig.tight_layout()
+        axes[index].legend(ncol=2, fontsize=7.5)
+    fig.suptitle(f"Camera alignment, {seconds}-second bins: what changes with movement and inference mode?",
+                 fontsize=16)
+    fig.text(.06, .015,
+             "R = camera 1 to camera 2 rotation. SIFT = matched image features; 3D joints = MediaPipe skeletons. "
+             "Angles measure disagreement, not ground-truth error.\n"
+             "Global = one fit across all bins' training frames; bin = one fit in that bin. "
+             "Fits use the first 80% of each bin; pixel errors use the final 20% and the same continuous-mode 2D reference.",
+             fontsize=9, va="bottom")
+    fig.tight_layout(rect=(0, .055, 1, .975), h_pad=1.8)
     fig.savefig(out / f"{seconds}s_bin_diagnostics.png", dpi=160)
     plt.close(fig)
 

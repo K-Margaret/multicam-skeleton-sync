@@ -432,3 +432,15 @@ are measured against MediaPipe 2D joints, so they are not anatomical ground
 truth; the 2D motion proxy can understate movement mainly along depth.
 The depth diagnostic also depends on the estimated 3D skeleton and PnP, so it
 is not used to assign still/moving labels.
+
+In each diagnostics figure, panels A–G mean: (A) visible 2D body movement,
+(B) angular difference between each bin rotation and the global 2D SIFT
+rotation, (C) angular difference between the SIFT and MediaPipe 3D rotations
+from the same bin, (D) how changing MediaPipe inference mode changes its 3D
+rotation, (E) held-out cross-camera projection error against continuous-mode
+2D joints, (F) that error minus the continuous-mode error, and (G) estimated
+leg-bone length disagreement between cameras. Smaller angles mean greater
+agreement, not necessarily greater accuracy; panel F values below zero mean
+less pixel error than continuous mode. Continuous VIDEO tracks through the
+whole recording, reset VIDEO restarts tracking at bin boundaries, and IMAGE
+detects each frame independently.
