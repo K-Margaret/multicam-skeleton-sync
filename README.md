@@ -444,3 +444,25 @@ agreement, not necessarily greater accuracy; panel F values below zero mean
 less pixel error than continuous mode. Continuous VIDEO tracks through the
 whole recording, reset VIDEO restarts tracking at bin boundaries, and IMAGE
 detects each frame independently.
+
+To compare rotation stability without using 2D landmark reprojection error
+as a truth measure, run:
+
+```bash
+./.venv/bin/python scripts/compare_rotation_stability.py
+```
+
+This reads the saved 2-second and 5-second fits and writes
+`{2,5}s_rotation_stability.png`, `{2,5}s_rotation_stability.csv`, and
+`rotation_stability_summary.json` in `outputs/binned_pose/analysis`.
+For each bin and method, it reports
+`cos(theta) = (trace(R_bin @ R_global.T) - 1) / 2`, where `theta` is the
+camera-rotation difference. A value of 1 means the fitted rotations agree.
+The SIFT curve compares SIFT bin R with SIFT global R. Each MediaPipe curve
+compares its own inference mode's 3D bin R with that mode's 3D global R.
+These global fits include each bin's training frames, so the comparison is
+descriptive rather than independent validation. A fixed camera pair should
+have one physical R; differences in fitted R are estimator variability.
+The plot also shows 2D image-joint motion, MediaPipe/PnP-inferred hip-depth
+change, and the 3D RANSAC inlier fraction. The depth proxy itself may be
+noisy, and neither motion series is ground-truth movement in depth.

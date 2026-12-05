@@ -10,10 +10,16 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from analyze_binned_pose_alignment import (compare_poses, fit_sift_by_bin,
                                            quartile_labels, rotation_angle_deg)
+from compare_rotation_stability import rotation_cosine
 from extract_binned_mediapipe import frame_bins
 
 
 class BinnedPoseAlignmentTests(unittest.TestCase):
+    def test_rotation_cosine_is_cosine_of_relative_3d_angle(self):
+        rotation, _ = cv2.Rodrigues(np.array([0., 0., np.pi / 3]))
+        self.assertAlmostEqual(rotation_cosine(rotation, np.eye(3)), .5)
+        self.assertAlmostEqual(rotation_cosine(rotation, rotation), 1.)
+
     def test_bins_cover_each_frame_once(self):
         self.assertEqual(frame_bins(765, 24., 2.),
                          [(start, min(start + 48, 765)) for start in range(0, 765, 48)])
