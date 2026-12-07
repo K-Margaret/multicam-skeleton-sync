@@ -35,7 +35,12 @@ MODES = ("continuous", "reset", "image")
 
 
 def load_cache(path: Path) -> dict:
-    """Read an all-frame cache with (F, 33) mask and synchronized frame IDs."""
+    """Read F synchronized MediaPipe frames and validate their joint mask.
+
+    Per camera: ``uv`` (F, 33, 2) native pixels; ``world_xyz`` and
+    ``camera_xyz`` (F, 33, 3) metres; ``visibility`` (F, 33);
+    ``pnp_error_px`` (F,). Shared ``fit_mask`` is (F, 33) bool.
+    """
     with np.load(path) as data:
         result = {key: data[key].copy() for key in data.files}
     frames = result["frames"]
@@ -49,7 +54,12 @@ def load_cache(path: Path) -> dict:
 def load_or_extract_sift(cache_path: Path, recordings: Path, frame_count: int,
                          *, stride: int, width: int, max_features: int,
                          ratio: float, max_matches_per_frame: int) -> dict:
-    """Share the same decoded SIFT matches across 2s and 5s experiments."""
+    """Load or save one .npz cache of SIFT matches for 2 s and 5 s analyses.
+
+    The result has (N, 2) native-pixel coordinates per camera and (N,)
+    frame indices/descriptor distances. Scalar extraction settings are saved
+    alongside the pairs to invalidate a cache made with different settings.
+    """
     settings = {"frame_count": frame_count, "stride": stride, "width": width,
                 "max_features": max_features, "ratio": ratio,
                 "max_matches_per_frame": max_matches_per_frame}
@@ -66,7 +76,7 @@ def load_or_extract_sift(cache_path: Path, recordings: Path, frame_count: int,
         keep = pairs["frame"] < frame_count
         pairs = {key: value[keep] for key, value in pairs.items()}
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(cache_path, **pairs, **settings)
+    np.savez_compressed(cache_path, **pairs, **settings)  # .npz, not .npy
     return pairs
 
 

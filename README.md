@@ -423,7 +423,10 @@ either 3D fit or comparison.
 
 For 2D SIFT, frames are sampled every eight original frames at 1280-pixel
 width. The existing symmetric k=2 nearest-neighbor and 0.75 ratio rule forms
-feature pairs. Calibrated essential-matrix RANSAC and `recoverPose` fit one
+feature pairs. `scripts/analyze_binned_pose_alignment.py` creates or reuses
+`outputs/binned_pose/sift_pairs_stride8.npz`; it contains paired (N, 2)
+native-pixel points, (N,) frame indices, and (N,) descriptor distances.
+Calibrated essential-matrix RANSAC and `recoverPose` fit one
 global SIFT R from the union of training frames and one SIFT R per bin from
 that bin's training frames. Median Sampson error is measured on the held-out
 SIFT matches in the final 20% of each bin. 2D SIFT determines translation

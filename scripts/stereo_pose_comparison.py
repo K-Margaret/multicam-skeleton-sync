@@ -127,12 +127,14 @@ def fit_sift_pose(pairs_path: Path, matrices: dict, distortion: dict,
     """Fit SIFT R and t direction, then one MP3D-derived metric magnitude.
 
     SIFT pairs are (N, 2) native image pixels with (N,) frame indices.
-    The scale uses the continuous cache's (F, 33, 3) camera XYZ arrays.
+    ``mask`` is (F, 33). The scale uses the continuous cache's
+    (F, 33, 3) PnP camera XYZ arrays. The returned R and t are repeated
+    across F frames to shapes (F, 3, 3) and (F, 3).
     """
     with np.load(pairs_path) as data:
         pairs = {key: data[key].copy() for key in
                  ("camera1", "camera2", "frame", "descriptor_distance")}
-    selected = pairs["frame"] < len(continuous["frames"])
+    selected = pairs["frame"] < len(continuous["frames"])  # (N,) bool
     fit = fit_essential_pose(pairs, selected, matrices, distortion,
                              threshold_px, iterations)
     magnitude = fit_translation_scale(
@@ -513,7 +515,8 @@ def main() -> None:
                         default="continuous")
     parser.add_argument("--cache", type=Path, default=ROOT / "outputs/binned_pose")
     parser.add_argument("--sift-pairs", type=Path,
-                        default=ROOT / "outputs/binned_pose/sift_pairs_stride8.npz")
+                        default=ROOT / "outputs/binned_pose/sift_pairs_stride8.npz",
+                        help=".npz SIFT matches produced by analyze_binned_pose_alignment.py")
     parser.add_argument("--calibration", type=Path,
                         default=ROOT / "outputs/video_camera_calibration")
     parser.add_argument("--out", type=Path,
@@ -523,7 +526,8 @@ def main() -> None:
     parser.add_argument("--threshold-m", type=float, default=.15)
     parser.add_argument("--global-ransac-iters", type=int, default=2000)
     parser.add_argument("--frame-ransac-iters", type=int, default=300)
-    parser.add_argument("--sift-threshold-px", type=float, default=3.)
+    parser.add_argument("--sift-threshold-px", type=float, default=3.,
+                        help="Essential-matrix RANSAC threshold in native pixels")
     parser.add_argument("--sift-ransac-iters", type=int, default=3000)
     args = parser.parse_args()
     if args.rotation_stability_only:
@@ -533,8 +537,9 @@ def main() -> None:
             or args.frame_ransac_iters < 1 or args.sift_threshold_px <= 0
             or args.sift_ransac_iters < 1):
         parser.error("RANSAC thresholds and iteration counts must be positive")
-    # Each cache has F synchronized frames, (F, 33, 2) image pixels, and
-    # (F, 33, 3) camera-coordinate joints. Camera 1 and 2 share frame indices.
+    # Each cache has F synchronized frames, (F, 33, 2) image pixels,
+    # (F, 33, 3) MediaPipe world XYZ and PnP camera XYZ. Camera 1 and 2
+    # share frame indices. The SIFT scale below uses camera XYZ only.
     continuous = load_cache(args.cache / "continuous_pose.npz")
     cache_name = "reset_2s_pose.npz" if args.mode == "reset" else f"{args.mode}_pose.npz"
     cache = load_cache(args.cache / cache_name)

@@ -25,11 +25,21 @@ from rigid_registration import rotation_angle_deg  # noqa: E402
 
 def normalized_points(points: np.ndarray, matrix: np.ndarray,
                       distortion: np.ndarray) -> np.ndarray:
+    """Convert (N, 2) pixels to (N, 2) normalized image coordinates.
+
+    ``matrix`` is K with shape (3, 3); ``distortion`` has D coefficients.
+    Returned coordinates are normalized, so their focal length is 1.
+    """
     return cv2.undistortPoints(np.asarray(points, np.float64).reshape(-1, 1, 2),
                                matrix, distortion).reshape(-1, 2)
 
 
 def joint_correspondences(npz_path: Path) -> dict:
+    """Flatten paired body detections from (F, 33, 2) to (N, 2) pixels.
+
+    The returned ``frame`` and ``joint`` arrays are (N,), so each pixel pair
+    retains its original frame and MediaPipe joint index.
+    """
     with np.load(npz_path) as data:
         frames = data["frames"].astype(int)
         one, two = data["camera1_uv"], data["camera2_uv"]
@@ -44,9 +54,14 @@ def joint_correspondences(npz_path: Path) -> dict:
             "frame": frames[frame_index], "joint": joint_index}
 
 
-def knn_ratio_matches(descriptors1: np.ndarray, descriptors2: np.ndarray,
+def knn_ratio_matches(descriptors1: np.ndarray | None,
+                      descriptors2: np.ndarray | None,
                       ratio: float) -> list[cv2.DMatch]:
-    """Symmetric Lowe k=2 nearest-neighbor ratio test with one-to-one matches."""
+    """Match (K1, 128)/(K2, 128) SIFT descriptors with mutual k=2 ratio.
+
+    Either descriptor array may be None when its image has no keypoints.
+    The result is a list of M one-to-one OpenCV matches, M <= min(K1, K2).
+    """
     if descriptors1 is None or descriptors2 is None or min(len(descriptors1), len(descriptors2)) < 2:
         return []
     matcher = cv2.BFMatcher(cv2.NORM_L2)
@@ -62,6 +77,12 @@ def knn_ratio_matches(descriptors1: np.ndarray, descriptors2: np.ndarray,
 def feature_correspondences(recordings: Path, *, stride: int, width: int,
                             max_features: int, ratio: float,
                             max_matches_per_frame: int) -> dict:
+    """Match SIFT features in synchronized video frames.
+
+    The returned ``camera1`` and ``camera2`` arrays are (N, 2) matched
+    native-pixel coordinates; ``frame`` and ``descriptor_distance`` are (N,).
+    N is the total number of retained matches across sampled frames.
+    """
     captures = {camera: cv2.VideoCapture(str(recordings / f"{camera}.mov"))
                 for camera in CAMERAS}
     if any(not capture.isOpened() for capture in captures.values()):
@@ -83,13 +104,15 @@ def feature_correspondences(recordings: Path, *, stride: int, width: int,
                 gray = cv2.cvtColor(cv2.resize(image, None, fx=scale, fy=scale,
                                                interpolation=cv2.INTER_AREA),
                                     cv2.COLOR_BGR2GRAY)
-                images[camera] = gray
+                images[camera] = gray  # (resized_height, resized_width) uint8
                 scales[camera] = scale
             key1, desc1 = sift.detectAndCompute(images["camera1"], None)
             key2, desc2 = sift.detectAndCompute(images["camera2"], None)
+            # key*: lists of 2D keypoints; desc*: (keypoint_count, 128) or None.
             matches = sorted(knn_ratio_matches(desc1, desc2, ratio),
                              key=lambda match: match.distance)[:max_matches_per_frame]
             for match in matches:
+                # Undo resizing so saved points match the native-pixel K matrices.
                 points1.append(np.array(key1[match.queryIdx].pt) / scales["camera1"])
                 points2.append(np.array(key2[match.trainIdx].pt) / scales["camera2"])
                 frame_ids.append(frame)
@@ -106,62 +129,87 @@ def feature_correspondences(recordings: Path, *, stride: int, width: int,
 
 def fit_essential_pose(pairs: dict, selected: np.ndarray, matrices: dict,
                        distortion: dict, threshold_px: float, max_iters: int) -> dict:
-    """Fit R and unit t from selected (N, 2) pixel correspondences.
+    """Fit one camera-1-to-camera-2 R and unit t from matched image points.
 
-    ``selected`` has shape (N,). Points are undistorted with each camera's
-    K before essential-matrix RANSAC. The returned t has unknown metric scale.
+    Inputs:
+        pairs["camera1"], pairs["camera2"]: (N, 2) native-pixel matches.
+        selected: (N,) bool; M = selected.sum() pairs enter the fit.
+        matrices[camera]: (3, 3) intrinsic K; distortion[camera]: (D,).
+        threshold_px: scalar RANSAC threshold in pixels; max_iters: scalar.
+
+    Returns a dict with essential (3, 3), rotation (3, 3),
+    translation_unit (3,), pose_inliers (M,), and scalar counts/focal_px.
+    The unit translation is only a direction; 2D pairs cannot set its scale.
     """
-    first = normalized_points(pairs["camera1"][selected], matrices["camera1"],
-                              distortion["camera1"])
-    second = normalized_points(pairs["camera2"][selected], matrices["camera2"],
-                               distortion["camera2"])
-    if len(first) < 8:
+    # Each array is (M, 2): undistorted, normalized camera coordinates.
+    camera1_normalized = normalized_points(
+        pairs["camera1"][selected], matrices["camera1"], distortion["camera1"])
+    camera2_normalized = normalized_points(
+        pairs["camera2"][selected], matrices["camera2"], distortion["camera2"])
+    if len(camera1_normalized) < 8:
         raise ValueError("At least eight 2D correspondences are required")
+    # focal: scalar pixels. Convert the pixel RANSAC threshold to normalized
+    # units because OpenCV sees the already-undistorted normalized points.
     focal = np.mean([matrices[camera][axis, axis]
                      for camera in CAMERAS for axis in (0, 1)])
-    essential, mask = cv2.findEssentialMat(
-        first, second, focal=1., pp=(0., 0.), method=cv2.RANSAC,
+    # essential: (3, 3) or stacked (3*K, 3);
+    # ransac_mask: (M, 1) inlier flags from the 2D epipolar fit.
+    essential, ransac_mask = cv2.findEssentialMat(
+        camera1_normalized, camera2_normalized,
+        focal=1., pp=(0., 0.), method=cv2.RANSAC,
         prob=0.999, threshold=threshold_px / focal, maxIters=max_iters)
     if essential is None:
         raise ValueError("Essential-matrix RANSAC failed")
     # OpenCV may return several 3x3 candidates for minimal five-point samples.
-    candidates = essential.reshape(-1, 3, 3)
-    best = None
-    for candidate in candidates:
-        positive, rotation, translation, pose_mask = cv2.recoverPose(
-            candidate, first, second, np.eye(3), mask=mask.copy())
-        if best is None or positive > best["positive_depth"]:
-            best = {"essential": candidate, "rotation": rotation,
-                    "translation_unit": translation.ravel(),
-                    "ransac_inliers": int(np.count_nonzero(mask)),
-                    "positive_depth": int(positive),
-                    "pose_inliers": pose_mask.ravel() > 0,
-                    "focal_px": float(focal)}
-    return best
+    candidates = essential.reshape(-1, 3, 3)  # (K, 3, 3)
+    best_pose = None
+    for candidate_E in candidates:
+        # rotation: (3, 3); translation: (3, 1) unit direction;
+        # cheirality_mask: (M, 1) after positive-depth filtering;
+        # positive_depth_count: scalar count of surviving matches.
+        positive_depth_count, rotation, translation, cheirality_mask = cv2.recoverPose(
+            candidate_E, camera1_normalized, camera2_normalized,
+            np.eye(3), mask=ransac_mask.copy())
+        if best_pose is None or positive_depth_count > best_pose["positive_depth"]:
+            best_pose = {"essential": candidate_E, "rotation": rotation,
+                         "translation_unit": translation.ravel(),
+                         "ransac_inliers": int(np.count_nonzero(ransac_mask)),
+                         "positive_depth": int(positive_depth_count),
+                         "pose_inliers": cheirality_mask.ravel() > 0,
+                         "focal_px": float(focal)}
+    return best_pose
 
 
 def sampson_errors_px(pairs: dict, pose: dict, matrices: dict,
                       distortion: dict) -> np.ndarray:
+    """Return an (N,) approximate symmetric epipolar error in pixels.
+
+    Input pixel pairs are (N, 2). ``pose['essential']`` is (3, 3) and
+    ``pose['focal_px']`` is the scalar used to convert normalized residuals
+    back to approximately pixel units.
+    """
     first = normalized_points(pairs["camera1"], matrices["camera1"],
                               distortion["camera1"])
     second = normalized_points(pairs["camera2"], matrices["camera2"],
                                distortion["camera2"])
-    one = np.column_stack((first, np.ones(len(first))))
-    two = np.column_stack((second, np.ones(len(second))))
+    one = np.column_stack((first, np.ones(len(first))))  # (N, 3) homogeneous rays
+    two = np.column_stack((second, np.ones(len(second))))  # (N, 3)
     essential = pose["essential"]
-    e_one = one @ essential.T
-    et_two = two @ essential
+    e_one = one @ essential.T  # (N, 3) epipolar lines in camera 2
+    et_two = two @ essential  # (N, 3) epipolar lines in camera 1
     numerator = np.sum(two * e_one, axis=1) ** 2
     denominator = e_one[:, 0] ** 2 + e_one[:, 1] ** 2 + et_two[:, 0] ** 2 + et_two[:, 1] ** 2
     return np.sqrt(numerator / np.maximum(denominator, 1e-18)) * pose["focal_px"]
 
 
 def direction_angle_degrees(first: np.ndarray, second: np.ndarray) -> float:
+    """Angle in degrees between two nonzero translation vectors of shape (3,)."""
     cosine = np.dot(first, second) / (np.linalg.norm(first) * np.linalg.norm(second))
     return float(np.degrees(np.arccos(np.clip(cosine, -1, 1))))
 
 
 def essential_from_pose(rotation: np.ndarray, translation: np.ndarray) -> np.ndarray:
+    """Form E=[t_unit]x R; input R is (3, 3), t is (3,), output E is (3, 3)."""
     unit = translation / np.linalg.norm(translation)
     skew = np.array([[0., -unit[2], unit[1]],
                      [unit[2], 0., -unit[0]],
@@ -171,6 +219,7 @@ def essential_from_pose(rotation: np.ndarray, translation: np.ndarray) -> np.nda
 
 def save_feature_preview(recordings: Path, pairs: dict, inliers: np.ndarray,
                          out: Path, width: int = 960) -> None:
+    """Draw first-frame SIFT matches; ``inliers`` is (N,) for (N, 2) pairs."""
     frame = int(pairs["frame"][0])
     images = []
     scales = []
@@ -201,6 +250,7 @@ def save_feature_preview(recordings: Path, pairs: dict, inliers: np.ndarray,
 
 
 def read_reference_pose(path: Path) -> dict:
+    """Read reference camera-1-to-camera-2 R (3, 3) and t (3,)."""
     with np.load(path) as data:
         return {"rotation": data["R_12"], "translation": data["t_12"]}
 
