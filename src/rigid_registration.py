@@ -3,6 +3,24 @@
 import numpy as np
 
 
+def rotation_cosine(first: np.ndarray, second: np.ndarray) -> np.ndarray | np.float64:
+    """Cosine of the geodesic SO(3) angle between two 3x3 rotations.
+
+    Accepts individual matrices or matching leading batch dimensions.
+    This is ``(trace(R1 @ R2.T) - 1) / 2``, clipped for roundoff.
+    """
+    first, second = np.asarray(first), np.asarray(second)
+    if first.shape[-2:] != (3, 3) or second.shape[-2:] != (3, 3):
+        raise ValueError("Rotations must end in (3, 3)")
+    relative = first @ np.swapaxes(second, -1, -2)
+    return np.clip((np.trace(relative, axis1=-2, axis2=-1) - 1.) / 2., -1., 1.)
+
+
+def rotation_angle_deg(first: np.ndarray, second: np.ndarray) -> float:
+    """Geodesic angular difference in degrees between individual rotations."""
+    return float(np.degrees(np.arccos(rotation_cosine(first, second))))
+
+
 def fit_rigid(source: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Find R, t minimizing ||R @ source_i + t - target_i|| squared.
 

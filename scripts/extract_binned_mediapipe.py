@@ -14,8 +14,9 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from camera import mp_cache_to_camera_coords  # noqa: E402
-from core import extract_all_poses, initialize_pose_model_new  # noqa: E402
+from mediapipe_pose import (  # noqa: E402
+    extract_all_poses, initialize_pose_model_new, mp_cache_to_camera_coords,
+)
 from project_independent_skeletons import (  # noqa: E402
     load_intrinsics, observed_pixels, video_info,
 )
@@ -25,6 +26,7 @@ JOINTS = 33
 
 
 def frame_bins(frame_count: int, fps: float, seconds: float) -> list[tuple[int, int]]:
+    """Partition original frame indices into nonoverlapping [start, stop) bins."""
     if frame_count < 1 or fps <= 0 or seconds <= 0:
         raise ValueError("Frame count, FPS, and bin duration must be positive")
     width = int(round(fps * seconds))
@@ -88,6 +90,7 @@ def cache_to_arrays(cache: dict, matrix: np.ndarray, distortion: np.ndarray,
 
 
 def main() -> None:
+    """Decode paired videos, extract one inference mode, and cache every frame."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("continuous", "reset", "image"), required=True)
     parser.add_argument("--bin-seconds", type=float, choices=(2., 5.),
@@ -124,6 +127,7 @@ def main() -> None:
         if args.max_frames < 1:
             parser.error("--max-frames must be positive")
         count = min(count, args.max_frames)
+    # Reset mode starts a new MediaPipe VIDEO tracker at each bin boundary.
     bins = frame_bins(count, fps, args.bin_seconds) if args.mode == "reset" else [(0, count)]
     matrices, distortion = load_intrinsics(args.calibration,
                                            args.camera2_calibration_width,
@@ -137,6 +141,7 @@ def main() -> None:
                "inference_width": args.inference_width,
                "visibility_threshold": args.visibility,
                "cameras": {}}
+    # Each camera contributes (F, 33, 2) pixel UV and (F, 33, 3) camera XYZ.
     for camera in CAMERAS:
         cache = extract_mode(args.recordings / f"{camera}.mov", mode=args.mode,
                              frame_count=count, fps=fps, width=args.inference_width,
@@ -149,6 +154,7 @@ def main() -> None:
             "pnp_solved_frames": int(np.isfinite(converted["pnp_error_px"]).sum()),
             "mean_pnp_error_px": float(np.nanmean(converted["pnp_error_px"])),
         }
+    # fit_mask is (F, 33), paired body joints only, shared by both cameras.
     visible = ((arrays["camera1_visibility"] >= args.visibility)
                & (arrays["camera2_visibility"] >= args.visibility))
     visible[:, :11] = False

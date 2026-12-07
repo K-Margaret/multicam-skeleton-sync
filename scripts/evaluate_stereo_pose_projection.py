@@ -17,10 +17,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-from estimate_stereo_pose_2d import load_camera_matrices
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+from camera_calibration import load_intrinsics  # noqa: E402
 from rigid_registration import fit_rigid_ransac  # noqa: E402
 CAMERAS = ("camera1", "camera2")
 PRIOR_FITS = {
@@ -99,6 +98,11 @@ def fit_framewise_ransac(source: np.ndarray, target: np.ndarray,
 def cross_project_framewise(source: np.ndarray, target: np.ndarray,
                             rotations: np.ndarray, translations: np.ndarray,
                             matrices: dict, distortion: dict) -> tuple[dict, dict]:
+    """Project (F, 33, 3) XYZ through per-frame (F, 3, 3)/(F, 3) R,t.
+
+    Output UV and positive-depth masks have shapes (F, 33, 2) and (F, 33)
+    for each destination camera. R,t map camera 1 coordinates to camera 2.
+    """
     camera2_from_1 = np.einsum("fji,fki->fkj", rotations, source) + translations[:, None, :]
     camera1_from_2 = np.einsum("fij,fki->fkj", rotations,
                                 target - translations[:, None, :])
@@ -249,7 +253,7 @@ def main() -> None:
     capture.release()
     if fps <= 0:
         raise ValueError("Invalid video FPS")
-    matrices, distortion = load_camera_matrices(args.calibration,
+    matrices, distortion = load_intrinsics(args.calibration,
                                                  args.camera2_calibration_width,
                                                  width2)
     poses = {"baseline_3d": (baseline_r, baseline_t)}

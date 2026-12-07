@@ -24,11 +24,12 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from rigid_registration import fit_rigid_ransac  # noqa: E402
+from rigid_registration import fit_rigid_ransac, rotation_cosine  # noqa: E402
+from camera_calibration import load_intrinsics  # noqa: E402
 from analyze_binned_pose_alignment import (  # noqa: E402
-    load_cache, motion_series, rotation_angle_deg,
+    load_cache, motion_series,
 )
-from estimate_stereo_pose_2d import fit_essential_pose, load_camera_matrices  # noqa: E402
+from estimate_stereo_pose_2d import fit_essential_pose  # noqa: E402
 from evaluate_stereo_pose_projection import (  # noqa: E402
     cross_project_framewise, fit_translation_scale,
 )
@@ -43,12 +44,6 @@ LABELS = {
 }
 COLORS = {"sift": "#dc2626", "global_3d": "#52525b",
           "bin_3d": "#2563eb", "frame_3d": "#ea580c"}
-
-
-def rotation_cosine(first: np.ndarray, second: np.ndarray) -> np.ndarray:
-    """Cosine of the geodesic SO(3) angle, including batched rotations."""
-    relative = first @ np.swapaxes(second, -1, -2)
-    return np.clip((np.trace(relative, axis1=-2, axis2=-1) - 1.) / 2., -1., 1.)
 
 
 def direction_cosine(first: np.ndarray, second: np.ndarray) -> np.ndarray:
@@ -77,6 +72,12 @@ def masked_mean(values: np.ndarray, mask: np.ndarray, axis: int) -> np.ndarray:
 def fit_3d_poses(cache: dict, mask: np.ndarray, bins: list[tuple[int, int]],
                  threshold_m: float, global_iters: int,
                  frame_iters: int) -> tuple[dict, dict]:
+    """Fit three 3D RANSAC models on the same (F, 33) body-joint mask.
+
+    Camera XYZ arrays are (F, 33, 3) in metres. Returned rotations are
+    (F, 3, 3), translations (F, 3), and joint inlier masks (F, 33).
+    Global and bin poses are repeated across the frames they govern.
+    """
     source = cache["camera1_camera_xyz"]
     target = cache["camera2_camera_xyz"]
     count = len(source)
@@ -123,6 +124,11 @@ def fit_3d_poses(cache: dict, mask: np.ndarray, bins: list[tuple[int, int]],
 def fit_sift_pose(pairs_path: Path, matrices: dict, distortion: dict,
                   continuous: dict, mask: np.ndarray,
                   threshold_px: float, iterations: int) -> tuple[dict, dict]:
+    """Fit SIFT R and t direction, then one MP3D-derived metric magnitude.
+
+    SIFT pairs are (N, 2) native image pixels with (N,) frame indices.
+    The scale uses the continuous cache's (F, 33, 3) camera XYZ arrays.
+    """
     with np.load(pairs_path) as data:
         pairs = {key: data[key].copy() for key in
                  ("camera1", "camera2", "frame", "descriptor_distance")}
@@ -145,6 +151,12 @@ def fit_sift_pose(pairs_path: Path, matrices: dict, distortion: dict,
 
 def analyze(cache: dict, poses: dict, inliers: dict, mask: np.ndarray,
             matrices: dict, distortion: dict, threshold_m: float) -> tuple[dict, np.ndarray]:
+    """Cross-project all methods and score one shared (F, 33) body mask.
+
+    For each method, ``joint_px`` is (F, 33, 2): the final axis is camera 1
+    and camera 2's pixel distance to their respective observed 2D joints.
+    Only positive-depth projections from every method remain in ``common``.
+    """
     source = cache["camera1_camera_xyz"]
     target = cache["camera2_camera_xyz"]
     count = len(source)
@@ -345,8 +357,158 @@ def save_figures(out: Path, mode: str, cache: dict, errors: dict,
     plt.close(fig)
 
 
+STABILITY_METHODS = (
+    ("sift", "2D SIFT image features", "#dc2626"),
+    ("continuous", "3D skeleton: continuous VIDEO", "#374151"),
+    ("reset", "3D skeleton: tracker reset each bin", "#059669"),
+    ("image", "3D skeleton: independent IMAGE", "#7c3aed"),
+)
+
+
+def read_csv(path: Path) -> list[dict]:
+    with path.open(newline="") as stream:
+        return list(csv.DictReader(stream))
+
+
+def stability_rows(analysis: Path, seconds: int) -> list[dict]:
+    with np.load(analysis / f"{seconds}s_bin_transforms.npz") as data:
+        rotations = {key: data[key].copy() for key in data.files if key.endswith("_R_12")}
+        starts = data["bin_start_frames"].copy()
+        stops = data["bin_stop_frames_exclusive"].copy()
+    measurements = read_csv(analysis / f"{seconds}s_bins.csv")
+    sift_measurements = read_csv(analysis / f"{seconds}s_sift_bins.csv")
+    continuous = {int(row["bin_index"]): row for row in measurements
+                  if row["mode"] == "continuous"}
+    by_mode = {(row["mode"], int(row["bin_index"])): row
+               for row in measurements}
+    if len(continuous) != len(starts) or len(sift_measurements) != len(starts):
+        raise ValueError(f"Incomplete {seconds}s bin metrics")
+    rows = []
+    for index, (start, stop) in enumerate(zip(starts, stops)):
+        if int(sift_measurements[index]["bin_index"]) != index:
+            raise ValueError(f"SIFT rows are out of bin order in {seconds}s data")
+        reference = continuous[index]
+        row = {"bin_seconds": seconds, "bin_index": index,
+               "start_frame": int(start), "stop_frame_exclusive": int(stop),
+               "start_s": float(reference["start_s"]),
+               "stop_s": float(reference["stop_s"]),
+               "motion_class": reference["motion_class"],
+               "observed_2d_body_motion_torso_lengths_per_s": float(
+                   reference["body_motion_torso_lengths_per_s"]),
+               "mediapipe_pnp_hip_depth_motion_m_per_s": float(
+                   reference["hip_depth_motion_m_per_s"]),
+               "sift_training_matches": int(sift_measurements[index]["train_matches"]),
+               "sift_heldout_matches": int(sift_measurements[index]["heldout_matches"])}
+        for method, _, _ in STABILITY_METHODS:
+            if method == "sift":
+                bin_r = rotations["bin_2d_sift_R_12"][index]
+                global_r = rotations["global_2d_sift_R_12"]
+            else:
+                bin_r = rotations[f"{method}_bin_3d_mediapipe_R_12"][index]
+                global_r = rotations[f"{method}_global_3d_mediapipe_R_12"]
+                row[f"{method}_3d_ransac_inlier_ratio"] = float(
+                    by_mode[method, index]["ransac_inlier_ratio"])
+            cosine = rotation_cosine(bin_r, global_r)
+            row[f"{method}_bin_vs_global_rotation_cosine"] = cosine
+            row[f"{method}_bin_vs_global_rotation_deg"] = float(
+                np.degrees(np.arccos(cosine)))
+        rows.append(row)
+    return rows
+
+
+def summarize_stability(rows: list[dict]) -> dict:
+    output = {"bins": len(rows), "methods": {}}
+    for method, _, _ in STABILITY_METHODS:
+        key = f"{method}_bin_vs_global_rotation_cosine"
+        angles = f"{method}_bin_vs_global_rotation_deg"
+        values = np.array([row[key] for row in rows])
+        output["methods"][method] = {
+            "median_cosine": float(np.median(values)),
+            "minimum_cosine": float(np.min(values)),
+            "median_angle_deg": float(np.median([row[angles] for row in rows])),
+            "maximum_angle_deg": float(np.max([row[angles] for row in rows])),
+            "lowest_cosine_bin": int(rows[int(np.argmin(values))]["bin_index"]),
+        }
+    output["interpretation"] = (
+        "A fixed camera pair has one true R. Bin-versus-global cosine measures "
+        "fitted-rotation stability, not ground-truth accuracy. The global fit "
+        "includes training frames from each bin. 2D body motion comes from "
+        "MediaPipe image joints; hip-depth motion comes from MediaPipe 3D plus "
+        "PnP, so neither is an independent physical depth measurement.")
+    return output
+
+
+def save_stability_plot(rows: list[dict], out: Path, seconds: int) -> None:
+    centers = np.array([(row["start_s"] + row["stop_s"]) / 2 for row in rows])
+    colors = {"still": "#2563eb", "middle": "#9ca3af", "moving": "#ea580c"}
+    fig, axes = plt.subplots(4, 1, figsize=(13, 12), sharex=True)
+    for method, label, color in STABILITY_METHODS:
+        axes[0].plot(centers,
+                     [row[f"{method}_bin_vs_global_rotation_cosine"] for row in rows],
+                     marker="o", color=color, label=label)
+    axes[0].set_ylim(.80, 1.005)
+    axes[0].set_ylabel("Rotation cosine\n(1 = same R)")
+    axes[0].set_title("A. Is each bin's R consistent with its own method's global R?",
+                      loc="left")
+    axes[0].legend(ncol=2, fontsize=8)
+    axes[1].bar(centers,
+                [row["observed_2d_body_motion_torso_lengths_per_s"] for row in rows],
+                width=seconds * .78,
+                color=[colors[row["motion_class"]] for row in rows])
+    axes[1].set_ylabel("2D body movement\n(torso lengths/s)")
+    axes[1].set_title("B. Movement visible in the image (blue = least, orange = most)",
+                      loc="left")
+    axes[2].plot(centers,
+                 [row["mediapipe_pnp_hip_depth_motion_m_per_s"] for row in rows],
+                 marker="o", color="#a16207")
+    axes[2].set_ylabel("Inferred hip-depth\nchange (m/s)")
+    axes[2].set_title("C. Depth change inferred by MediaPipe + PnP (may itself be noisy)",
+                      loc="left")
+    for method, _, color in STABILITY_METHODS[1:]:
+        axes[3].plot(centers, [row[f"{method}_3d_ransac_inlier_ratio"] for row in rows],
+                     marker="o", color=color, label=method)
+    axes[3].set_ylim(0, 1.05)
+    axes[3].set_ylabel("3D fit inlier\nfraction")
+    axes[3].set_title("D. Fraction of 3D joint pairs that agree with the bin's rigid fit",
+                      loc="left")
+    axes[3].legend(ncol=3, fontsize=8)
+    axes[3].set_xlabel(f"Video time (seconds); one point per nonoverlapping {seconds}s bin")
+    for axis in axes:
+        axis.grid(alpha=.3)
+    fig.suptitle(f"Camera-rotation stability across {seconds}-second bins", fontsize=15)
+    fig.text(.05, .015,
+             "Rotation cosine = (trace(R_bin R_global^T) - 1)/2 = cos(relative rotation angle). "
+             "The SIFT and 3D curves compare each bin with a global fit from the same method.\n"
+             "A lower cosine shows fitted rotations disagree; it does not identify which fit is correct. "
+             "Panels B and C are motion proxies, not ground-truth depth labels.",
+             fontsize=9, va="bottom")
+    fig.tight_layout(rect=(0, .07, 1, .97), h_pad=1.5)
+    fig.savefig(out / f"{seconds}s_rotation_stability.png", dpi=160)
+    plt.close(fig)
+
+
+
+def run_rotation_stability(analysis: Path) -> dict:
+    """Regenerate the original 2 s/5 s bin stability CSVs and figures."""
+    report = {}
+    for seconds in (2, 5):
+        rows = stability_rows(analysis, seconds)
+        with (analysis / f"{seconds}s_rotation_stability.csv").open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        save_stability_plot(rows, analysis, seconds)
+        report[f"{seconds}s"] = summarize_stability(rows)
+    (analysis / "rotation_stability_summary.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
 def main() -> None:
+    """Select a comparison, load synchronized caches, fit poses, then score."""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rotation-stability-only", action="store_true",
+                        help="Regenerate 2 s/5 s bin-versus-global rotation reports")
+    parser.add_argument("--stability-analysis", type=Path,
+                        default=ROOT / "outputs/binned_pose/analysis")
     parser.add_argument("--mode", choices=("continuous", "reset", "image"),
                         default="continuous")
     parser.add_argument("--cache", type=Path, default=ROOT / "outputs/binned_pose")
@@ -364,10 +526,15 @@ def main() -> None:
     parser.add_argument("--sift-threshold-px", type=float, default=3.)
     parser.add_argument("--sift-ransac-iters", type=int, default=3000)
     args = parser.parse_args()
+    if args.rotation_stability_only:
+        print(json.dumps(run_rotation_stability(args.stability_analysis), indent=2))
+        return
     if (args.threshold_m <= 0 or args.global_ransac_iters < 1
             or args.frame_ransac_iters < 1 or args.sift_threshold_px <= 0
             or args.sift_ransac_iters < 1):
         parser.error("RANSAC thresholds and iteration counts must be positive")
+    # Each cache has F synchronized frames, (F, 33, 2) image pixels, and
+    # (F, 33, 3) camera-coordinate joints. Camera 1 and 2 share frame indices.
     continuous = load_cache(args.cache / "continuous_pose.npz")
     cache_name = "reset_2s_pose.npz" if args.mode == "reset" else f"{args.mode}_pose.npz"
     cache = load_cache(args.cache / cache_name)
@@ -380,16 +547,20 @@ def main() -> None:
     image = load_cache(args.cache / "image_pose.npz")
     reset = load_cache(args.cache / "reset_2s_pose.npz")
     mask = continuous["fit_mask"] & reset["fit_mask"] & image["fit_mask"]
-    matrices, distortion = load_camera_matrices(
+    # mask: (F, 33) bool; body joints 11–32 only, valid in every inference mode.
+    matrices, distortion = load_intrinsics(
         args.calibration, args.camera2_calibration_width,
         args.camera2_video_width)
+    # The SIFT pose has one R and one scaled t, repeated to (F, 3, 3)/(F, 3).
     sift_pose, sift_details = fit_sift_pose(
         args.sift_pairs, matrices, distortion, continuous, mask,
         args.sift_threshold_px, args.sift_ransac_iters)
+    # Fit global, 2 s bin, and independent framewise 3D R,t on the same mask.
     poses, inliers = fit_3d_poses(cache, mask, bins, args.threshold_m,
                                   args.global_ransac_iters,
                                   args.frame_ransac_iters)
     poses["sift"] = sift_pose
+    # common: (F, 33); exclude any joint with invalid projection in any method.
     errors, common = analyze(cache, poses, inliers, mask, matrices, distortion,
                               args.threshold_m)
     motion, _ = motion_series(continuous)

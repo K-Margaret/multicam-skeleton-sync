@@ -7,6 +7,7 @@ unit-length t. The translation magnitude is not observable from two views.
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import cv2
@@ -17,19 +18,9 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 CAMERAS = ("camera1", "camera2")
-
-
-def load_camera_matrices(calibration: Path, camera2_calibration_width: int,
-                         camera2_video_width: int) -> tuple[dict, dict]:
-    matrices = {camera: np.load(calibration / f"{camera}_K.npy").astype(float)
-                for camera in CAMERAS}
-    distortion = {camera: np.load(calibration / f"{camera}_dist.npy").astype(float)
-                  for camera in CAMERAS}
-    if any(matrix.shape != (3, 3) for matrix in matrices.values()):
-        raise ValueError("Both intrinsic matrices must be 3 x 3")
-    # Camera 2 intrinsics were obtained from a centered 1214-pixel crop.
-    matrices["camera2"][0, 2] += (camera2_video_width - camera2_calibration_width) / 2
-    return matrices, distortion
+sys.path.insert(0, str(ROOT / "src"))
+from camera_calibration import load_intrinsics  # noqa: E402
+from rigid_registration import rotation_angle_deg  # noqa: E402
 
 
 def normalized_points(points: np.ndarray, matrix: np.ndarray,
@@ -115,6 +106,11 @@ def feature_correspondences(recordings: Path, *, stride: int, width: int,
 
 def fit_essential_pose(pairs: dict, selected: np.ndarray, matrices: dict,
                        distortion: dict, threshold_px: float, max_iters: int) -> dict:
+    """Fit R and unit t from selected (N, 2) pixel correspondences.
+
+    ``selected`` has shape (N,). Points are undistorted with each camera's
+    K before essential-matrix RANSAC. The returned t has unknown metric scale.
+    """
     first = normalized_points(pairs["camera1"][selected], matrices["camera1"],
                               distortion["camera1"])
     second = normalized_points(pairs["camera2"][selected], matrices["camera2"],
@@ -158,11 +154,6 @@ def sampson_errors_px(pairs: dict, pose: dict, matrices: dict,
     numerator = np.sum(two * e_one, axis=1) ** 2
     denominator = e_one[:, 0] ** 2 + e_one[:, 1] ** 2 + et_two[:, 0] ** 2 + et_two[:, 1] ** 2
     return np.sqrt(numerator / np.maximum(denominator, 1e-18)) * pose["focal_px"]
-
-
-def rotation_angle_degrees(first: np.ndarray, second: np.ndarray) -> float:
-    cosine = (np.trace(first @ second.T) - 1) / 2
-    return float(np.degrees(np.arccos(np.clip(cosine, -1, 1))))
 
 
 def direction_angle_degrees(first: np.ndarray, second: np.ndarray) -> float:
@@ -215,6 +206,7 @@ def read_reference_pose(path: Path) -> dict:
 
 
 def main() -> None:
+    """Fit 2D joint and SIFT poses, then save rotation and unit translation."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--joints", type=Path, default=ROOT / "outputs/independent_3d_fit_no_face/cross_camera_joints.npz")
     parser.add_argument("--recordings", type=Path, default=ROOT / "assets/recordings")
@@ -245,9 +237,10 @@ def main() -> None:
     capture.release()
     if video_fps <= 0:
         raise ValueError("Cannot read camera2 frame rate")
-    matrices, distortion = load_camera_matrices(args.calibration,
+    matrices, distortion = load_intrinsics(args.calibration,
                                                  args.camera2_calibration_width,
                                                  camera2_width)
+    # Each route supplies (N, 2) matched native-pixel points and (N,) frames.
     pairs = {"joints": joint_correspondences(args.joints),
              "features": feature_correspondences(
                  args.recordings, stride=args.feature_stride, width=args.feature_width,
@@ -262,6 +255,7 @@ def main() -> None:
     arrays = {}
     fitted_poses = {}
     fig, axes = plt.subplots(2, 1, figsize=(12, 7), sharex=False)
+    # Hold out entire frames so feature and joint pairs from one frame stay together.
     for axis, (method, corresponding) in zip(axes, pairs.items()):
         unique_frames = np.unique(corresponding["frame"])
         validation_frames = unique_frames[::args.holdout_modulo]
@@ -292,7 +286,7 @@ def main() -> None:
                   "reference_3d_sampson_median_px_on_same_pairs": float(np.median(reference_errors)),
                   "rotation_camera1_to_camera2": final_pose["rotation"].tolist(),
                   "translation_direction_camera1_to_camera2": final_pose["translation_unit"].tolist(),
-                  "rotation_difference_from_3d_deg": rotation_angle_degrees(final_pose["rotation"], reference["rotation"]),
+                  "rotation_difference_from_3d_deg": rotation_angle_deg(final_pose["rotation"], reference["rotation"]),
                   "translation_direction_difference_from_3d_deg": direction_angle_degrees(final_pose["translation_unit"], reference_direction)}
         report["methods"][method] = result
         arrays[f"{method}_R_12"] = final_pose["rotation"]
@@ -314,7 +308,7 @@ def main() -> None:
         axis.grid(alpha=.3)
         print(f"{method}: {json.dumps(result)}", flush=True)
     axes[-1].set_xlabel("Time (s)")
-    report["rotation_difference_joints_vs_features_deg"] = rotation_angle_degrees(
+    report["rotation_difference_joints_vs_features_deg"] = rotation_angle_deg(
         fitted_poses["joints"]["rotation"], fitted_poses["features"]["rotation"])
     report["translation_direction_difference_joints_vs_features_deg"] = direction_angle_degrees(
         fitted_poses["joints"]["translation_unit"],

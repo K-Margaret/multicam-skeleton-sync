@@ -9,26 +9,46 @@ stereo scripts require Keypoint R-CNN weights separately; pass their local
 path with `--weights`. No recordings, photographs, model weights, or generated
 results are included in this repository.
 
+## Code map
+
+- `src/camera_calibration.py` owns checkerboard detection, intrinsic loading,
+  and the `image` and `two-videos` calibration commands.
+- `src/mediapipe_pose.py` owns MediaPipe extraction and the per-camera PnP
+  placement of its 33 world joints.
+- `src/rigid_registration.py` owns 3D RANSAC, ICP, scale normalization, and
+  joint smoothing.
+- `scripts/estimate_stereo_pose_2d.py` estimates camera rotation and unit
+  translation direction from 2D joints or SIFT matches.
+- `scripts/extract_binned_mediapipe.py` writes synchronized pose caches;
+  `scripts/analyze_binned_pose_alignment.py` evaluates 2 s and 5 s bins;
+  `scripts/stereo_pose_comparison.py` compares global, bin, and framewise poses
+  and can regenerate the rotation-stability report.
+
+In the analysis scripts, `F` means synchronized frames, `J=33` MediaPipe
+joints, and `N` matched points. `uv` is `(F, J, 2)` in native pixels;
+`camera_xyz` is `(F, J, 3)`; `fit_mask` is `(F, J)`. Every `R_12,t_12` maps
+camera 1 coordinates into camera 2 coordinates.
+
 ## Camera calibration
 
-`src/calibrate_image_demo.py` demonstrates a constrained one-image
+`src/camera_calibration.py image` demonstrates a constrained one-image
 checkerboard fit. One image cannot determine unrestricted intrinsics, so the
 script fixes focal-length equality, principal point, skew, and distortion.
 The 2 cm square size is a placeholder until physically measured.
 
 ```bash
-python src/calibrate_image_demo.py \
+python src/camera_calibration.py image \
   --image /path/to/checkerboard.heic \
   --out outputs/checkerboard_demo
 ```
 
-`src/calibrate_two_videos.py` collects distinct board views from each
+`src/camera_calibration.py two-videos` collects distinct board views from each
 calibration video, calls OpenCV calibration, and saves one intrinsic matrix
 and distortion vector per camera as NumPy arrays. It fixes the third radial
 distortion coefficient by default.
 
 ```bash
-python src/calibrate_two_videos.py \
+python src/camera_calibration.py two-videos \
   --camera1-video /path/to/camera1_checkerboard.mov \
   --camera2-video /path/to/camera2_checkerboard.mov \
   --out outputs/video_camera_calibration
@@ -445,9 +465,9 @@ is not used to assign still/moving labels.
 For a direct four-method comparison on the fresh 2-second pose caches, run:
 
 ```bash
-./.venv/bin/python scripts/compare_four_stereo_poses.py --mode continuous
-./.venv/bin/python scripts/compare_four_stereo_poses.py --mode reset
-./.venv/bin/python scripts/compare_four_stereo_poses.py --mode image
+./.venv/bin/python scripts/stereo_pose_comparison.py --mode continuous
+./.venv/bin/python scripts/stereo_pose_comparison.py --mode reset
+./.venv/bin/python scripts/stereo_pose_comparison.py --mode image
 ```
 
 This fits one global R,T from all MediaPipe 3D body pairs, one R,T within each
@@ -494,7 +514,7 @@ To compare rotation stability without using 2D landmark reprojection error
 as a truth measure, run:
 
 ```bash
-./.venv/bin/python scripts/compare_rotation_stability.py
+./.venv/bin/python scripts/stereo_pose_comparison.py --rotation-stability-only
 ```
 
 This reads the saved 2-second and 5-second fits and writes

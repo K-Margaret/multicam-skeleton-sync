@@ -16,26 +16,14 @@ import numpy as np
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT / "src"))
-from camera import mp_cache_to_camera_coords  # noqa: E402
-from core import POSE_EDGES, extract_all_poses, initialize_pose_model_new  # noqa: E402
+from mediapipe_pose import (  # noqa: E402
+    POSE_EDGES, extract_all_poses, initialize_pose_model_new,
+    mp_cache_to_camera_coords,
+)
 from rigid_registration import fit_rigid_ransac  # noqa: E402
+from camera_calibration import load_intrinsics  # noqa: E402
 
 JOINT_COUNT = 33
-
-
-def load_intrinsics(calibration: Path, camera2_width: int | None,
-                    recording2_width: int) -> tuple[dict, dict]:
-    matrices = {}
-    distortion = {}
-    for camera in ("camera1", "camera2"):
-        matrices[camera] = np.load(calibration / f"{camera}_K.npy").astype(np.float64)
-        distortion[camera] = np.load(calibration / f"{camera}_dist.npy").astype(np.float64)
-        if matrices[camera].shape != (3, 3):
-            raise ValueError(f"Invalid intrinsic matrix for {camera}")
-    # Keep the same centered-crop convention as overlay_all_frames_stereo.py.
-    if camera2_width is not None:
-        matrices["camera2"][0, 2] += (recording2_width - camera2_width) / 2.0
-    return matrices, distortion
 
 
 def video_info(path: Path) -> tuple[float, int, int]:

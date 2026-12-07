@@ -2,7 +2,7 @@ import cv2
 import matplotlib.pyplot as plt
 import numpy as np
 
-from core import POSE_EDGES, initialize_pose_model_new, extract_all_poses, view_frame
+from mediapipe_pose import POSE_EDGES, initialize_pose_model_new, extract_all_poses, view_frame
 
 def extract_poses_at_10fps(
     video_path: str,

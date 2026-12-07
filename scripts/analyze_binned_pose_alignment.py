@@ -11,7 +11,6 @@ import json
 import sys
 from pathlib import Path
 
-import cv2
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -21,12 +20,14 @@ from scipy.stats import spearmanr
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from rigid_registration import fit_rigid_ransac  # noqa: E402
+from rigid_registration import fit_rigid_ransac, rotation_angle_deg  # noqa: E402
+from camera_calibration import load_intrinsics  # noqa: E402
 from extract_binned_mediapipe import frame_bins  # noqa: E402
 from estimate_stereo_pose_2d import (  # noqa: E402
-    feature_correspondences, fit_essential_pose, load_camera_matrices,
+    feature_correspondences, fit_essential_pose,
     sampson_errors_px,
 )
+from evaluate_stereo_pose_projection import cross_project  # noqa: E402
 
 CAMERAS = ("camera1", "camera2")
 LEG_BONES = ((23, 25), (25, 27), (24, 26), (26, 28))
@@ -34,6 +35,7 @@ MODES = ("continuous", "reset", "image")
 
 
 def load_cache(path: Path) -> dict:
+    """Read an all-frame cache with (F, 33) mask and synchronized frame IDs."""
     with np.load(path) as data:
         result = {key: data[key].copy() for key in data.files}
     frames = result["frames"]
@@ -101,11 +103,6 @@ def fit_sift_by_bin(pairs: dict, bins: list[tuple[int, int]],
             "R_12": fit["rotation"], "t_unit_12": fit["translation_unit"],
         })
     return global_fit, rows
-
-
-def rotation_angle_deg(rotation: np.ndarray, reference: np.ndarray) -> float:
-    cosine = np.clip((np.trace(rotation @ reference.T) - 1.) / 2., -1., 1.)
-    return float(np.degrees(np.arccos(cosine)))
 
 
 def torso_length_px(uv: np.ndarray) -> np.ndarray:
@@ -187,33 +184,21 @@ def leg_quality(cache: dict, start: int, stop: int) -> dict:
     }
 
 
-def project_pose(cache: dict, frames: np.ndarray, rotation: np.ndarray,
-                 translation: np.ndarray, matrices: dict,
-                 distortion: dict) -> tuple[dict, dict]:
-    source = cache["camera1_camera_xyz"][frames]
-    target = cache["camera2_camera_xyz"][frames]
-    transformed = {"camera1": (target - translation) @ rotation,
-                   "camera2": source @ rotation.T + translation}
-    projected, positive = {}, {}
-    for camera in CAMERAS:
-        xyz = transformed[camera]
-        pixels = np.full(xyz.shape[:2] + (2,), np.nan)
-        good = np.isfinite(xyz).all(2) & (xyz[:, :, 2] > 0)
-        if good.any():
-            uv, _ = cv2.projectPoints(xyz[good], np.zeros(3), np.zeros(3),
-                                      matrices[camera], distortion[camera])
-            pixels[good] = uv.reshape(-1, 2)
-        projected[camera], positive[camera] = pixels, good
-    return projected, positive
-
-
 def compare_poses(cache: dict, reference: dict, frames: np.ndarray,
                   mask: np.ndarray, local: dict, global_fit: dict,
                   matrices: dict, distortion: dict) -> dict:
-    local_uv, local_good = project_pose(cache, frames, local["rotation"],
-                                        local["translation"], matrices, distortion)
-    global_uv, global_good = project_pose(cache, frames, global_fit["rotation"],
-                                          global_fit["translation"], matrices, distortion)
+    """Score local and global R,t on identical body joints in both cameras.
+
+    ``frames`` indexes the selected frames; ``mask`` is (F, 33). Each fit
+    contains one (3, 3) camera-1-to-camera-2 rotation and (3,) translation.
+    Pixel scores compare cross-projections with detected (F, 33, 2) UV.
+    """
+    source = cache["camera1_camera_xyz"][frames]  # (selected frames, 33, 3)
+    target = cache["camera2_camera_xyz"][frames]
+    local_uv, local_good = cross_project(source, target, local["rotation"],
+                                         local["translation"], matrices, distortion)
+    global_uv, global_good = cross_project(source, target, global_fit["rotation"],
+                                           global_fit["translation"], matrices, distortion)
     scores = {}
     for label, uv_reference in (("own", cache), ("continuous", reference)):
         for camera in CAMERAS:
@@ -234,8 +219,6 @@ def compare_poses(cache: dict, reference: dict, frames: np.ndarray,
             scores[f"{name}_{label}_combined_rms_px"] = float(np.sqrt(
                 sum(rms2 * count for rms2, count in totals)
                 / sum(count for _, count in totals)))
-    source = cache["camera1_camera_xyz"][frames]
-    target = cache["camera2_camera_xyz"][frames]
     for name, pose in (("local", local), ("global", global_fit)):
         residual = np.linalg.norm(source @ pose["rotation"].T
                                   + pose["translation"] - target, axis=2)
@@ -503,6 +486,7 @@ def save_figures(out: Path, seconds: int, rows: list[dict],
 
 
 def main() -> None:
+    """Fit and compare global/bin SIFT and MediaPipe poses for 2 s and 5 s."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path, default=ROOT / "outputs/binned_pose")
     parser.add_argument("--out", type=Path, default=ROOT / "outputs/binned_pose/analysis")
@@ -536,6 +520,7 @@ def main() -> None:
             or not 0 < args.sift_knn_ratio < 1
             or args.sift_threshold_px <= 0 or args.sift_ransac_iters < 1):
         parser.error("Invalid RANSAC or holdout settings")
+    # Each cache has F frames, (F, 33, 2) UV, and (F, 33, 3) camera XYZ.
     continuous = load_cache(args.cache / "continuous_pose.npz")
     image = load_cache(args.cache / "image_pose.npz")
     fps = float(continuous["fps"])
@@ -547,9 +532,10 @@ def main() -> None:
     previous_global_2d_sift_r = np.load(args.feature_pose)
     with np.load(args.board_pose) as data:
         board_r = data["R_12"]
-    matrices, distortion = load_camera_matrices(args.calibration,
+    matrices, distortion = load_intrinsics(args.calibration,
                                                  args.camera2_calibration_width,
                                                  args.camera2_video_width)
+    # Matched SIFT points are (N, 2) per camera, tagged with (N,) frame IDs.
     sift_pairs = load_or_extract_sift(
         args.sift_cache, args.recordings, frame_count,
         stride=args.sift_stride, width=args.sift_width,
@@ -563,12 +549,14 @@ def main() -> None:
                for cache in modes.values()):
             raise ValueError("Frame numbers differ among extraction modes")
         bins = frame_bins(frame_count, fps, seconds)
+        # (F, 33) shared body-joint validity makes the three modes comparable.
         common_mask = np.logical_and.reduce([cache["fit_mask"] for cache in modes.values()])
         bin_motion = np.array([np.nanmedian(body_motion[start + 1:stop])
                                for start, stop in bins])
         bin_leg_motion = np.array([np.nanmedian(leg_motion[start + 1:stop])
                                    for start, stop in bins])
         labels = quartile_labels(bin_motion)
+        # Time split within each bin: first 80% train, final 20% held out.
         train = np.zeros(frame_count, bool)
         holdouts = []
         for start, stop in bins:

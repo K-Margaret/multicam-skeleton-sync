@@ -11,7 +11,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-from mediapipe_self_reprojection import self_reprojection_errors
+from project_independent_skeletons import load_intrinsics, project
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -33,6 +33,43 @@ STEREO_METHODS = (
     ("Translation RANSAC", "ransac_translation_joints.npz", "#2563eb"),
     ("3-frame mean + RANSAC", "temporal_mean3_joints.npz", "#d97706"),
 )
+
+
+def self_reprojection_errors(source: Path, calibration: Path,
+                             camera2_recording: Path,
+                             camera2_calibration_width: int = 1214) -> dict:
+    """Measure own-view PnP consistency for cached (F, 33, 3) poses.
+
+    The result has one (F, 33) pixel-error array per camera. These are
+    distances to the same MediaPipe 2D joints used to place the 3D pose.
+    """
+    capture = cv2.VideoCapture(str(camera2_recording))
+    camera2_width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+    capture.release()
+    if camera2_width <= 0:
+        raise ValueError(f"Cannot read camera 2 width: {camera2_recording}")
+    matrices, distortion = load_intrinsics(
+        calibration, camera2_calibration_width, camera2_width)
+    with np.load(source) as data:
+        frames = data["frames"].astype(int)
+        xyz = {camera: data[f"{camera}_xyz"].copy() for camera in CAMERAS}
+        observed = {camera: data[f"{camera}_uv"].copy() for camera in CAMERAS}
+        saved_valid = {camera: data[f"{camera}_valid"].copy() for camera in CAMERAS}
+    errors = {}
+    for camera in CAMERAS:
+        if xyz[camera].shape != (len(frames), 33, 3):
+            raise ValueError(f"Expected 33 MediaPipe joints in {source}")
+        error = np.full((len(frames), 33), np.nan)
+        for index in range(len(frames)):
+            projected = project(xyz[camera][index], matrices[camera], distortion[camera])
+            valid = (saved_valid[camera][index]
+                     & np.isfinite(observed[camera][index]).all(axis=1)
+                     & np.isfinite(projected).all(axis=1))
+            error[index, valid] = np.linalg.norm(
+                projected[valid] - observed[camera][index, valid], axis=1)
+        errors[camera] = error
+    return {"frames": frames, "errors": errors,
+            "definition": "Same-camera MediaPipe world pose -> body/face PnP -> camera 3D -> original 2D detections"}
 
 
 def read_run(path: Path) -> dict:

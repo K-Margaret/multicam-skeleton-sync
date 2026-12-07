@@ -1,11 +1,19 @@
+"""MediaPipe pose extraction and placement of world landmarks in camera space.
+
+Landmark arrays contain 33 joints. Image coordinates are normalized in the
+MediaPipe cache; PnP converts them to native pixels before estimating a pose.
+"""
+
+import glob
+import os
+import urllib.request
+
 import cv2
+import matplotlib.pyplot as plt
 import mediapipe as mp
+import numpy as np
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
-import numpy as np
-import matplotlib.pyplot as plt
-import urllib.request
-import glob, os
 
 POSE_EDGES = [
     (0, 1), (1, 2), (2, 3), (3, 7), (0, 4), (4, 5), (5, 6), (6, 8), (9, 10), (11, 12),
@@ -212,8 +220,10 @@ def extract_all_poses(
       landmarker for each interval resets its tracker at the interval start.
     - independent_images: Use an IMAGE-mode landmarker on each decoded frame.
 
-    Returns a dict with 2D landmarks, 3D world landmarks (keyed by original frame index),
-    and video metadata needed for camera-coordinate transforms.
+    Returns a dict with 33 normalized 2D landmarks and 33 3D world landmarks
+    (metres), keyed by original frame index, plus video metadata needed for
+    camera-coordinate transforms. The 2D values are not native pixels until
+    multiplied by the original video width and height.
     """
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -321,6 +331,105 @@ def extract_all_poses(
         "step": step,
         "video_size": (orig_w, orig_h),
     }
+
+
+
+def mp_cache_to_camera_coords(mp_cache: dict, K: np.ndarray,
+                              dist_coeffs: np.ndarray, vis_thresh: float = 0.5,
+                              exclude_face: bool = False) -> tuple[dict, dict]:
+    """Place MediaPipe world joints into one camera's 3D coordinate system.
+
+    ``K`` has shape (3, 3) in native video pixels. Each cache frame contains
+    33 normalized 2D joints and 33 world joints in metres. Only joints above
+    ``vis_thresh`` enter PnP; ``exclude_face`` also removes indices 0–10 from
+    that fit. The returned maps associate frame index with (33, 3) camera XYZ
+    or None, and with one mean own-view pixel reprojection error.
+    """
+    w, h = mp_cache["video_size"]
+    reproj_thresh = max(8.0, 0.015 * w)  # scales tolerance with video resolution
+
+    cam_coords = {}
+    reproj_errors = {}
+
+    for idx in mp_cache["frame_indices"]:
+        lms_2d = mp_cache["landmarks_2d"][idx]
+        lms_world = mp_cache["landmarks_world"][idx]
+
+        if lms_2d is None or lms_world is None:
+            cam_coords[idx] = None
+            reproj_errors[idx] = np.nan
+            continue
+
+        # Keep only clearly visible landmarks for a stable PnP fit
+        valid = [i for i, lm in enumerate(lms_2d)
+                 if lm["visibility"] > vis_thresh and (not exclude_face or i >= 11)]
+        if len(valid) < 6:
+            cam_coords[idx] = None
+            reproj_errors[idx] = np.nan
+            continue
+
+        # PnP takes N matched 3D/2D points: (N, 3) metres and (N, 2) pixels.
+        img_pts = np.array(
+            [[lms_2d[i]["x"] * w, lms_2d[i]["y"] * h] for i in valid],
+            dtype=np.float64,
+        )
+        obj_pts = np.array(
+            [[lms_world[i]["x"], lms_world[i]["y"], lms_world[i]["z"]] for i in valid],
+            dtype=np.float64,
+        )
+
+        # Estimate MediaPipe-world -> camera R,t, rejecting inconsistent joints.
+        success, rvec, tvec, inliers = cv2.solvePnPRansac(
+            obj_pts,
+            img_pts,
+            K,
+            dist_coeffs,
+            reprojectionError=reproj_thresh,
+            flags=cv2.SOLVEPNP_EPNP,
+        )
+
+        # Reject failed fits or inverted solutions behind the camera (Z <= 0)
+        if not success or tvec is None or tvec[2, 0] <= 0:
+            cam_coords[idx] = None
+            reproj_errors[idx] = np.nan
+            continue
+
+        # Refine with iterative PnP using the inliers for a smoother fit
+        if inliers is not None and len(inliers) >= 4:
+            inlier_idx = inliers.ravel()
+            _, rvec, tvec = cv2.solvePnP(
+                obj_pts[inlier_idx],
+                img_pts[inlier_idx],
+                K,
+                dist_coeffs,
+                rvec=rvec,
+                tvec=tvec,
+                useExtrinsicGuess=True,
+                flags=cv2.SOLVEPNP_ITERATIVE,
+            )
+
+        R, _ = cv2.Rodrigues(rvec)
+        all_world = np.array(
+            [[lm["x"], lm["y"], lm["z"]] for lm in lms_world],
+            dtype=np.float64,
+        )
+        points_cam = (R @ all_world.T).T + tvec.T  # shape: (33, 3) in meters
+
+        # Compute mean 2D reprojection error on visible joints (sanity metric)
+        proj_pts, _ = cv2.projectPoints(
+            points_cam[valid], np.zeros((3, 1)), np.zeros((3, 1)), K, dist_coeffs
+        )
+        err = float(np.mean(np.linalg.norm(proj_pts.reshape(-1, 2) - img_pts, axis=1)))
+
+        cam_coords[idx] = points_cam
+        reproj_errors[idx] = err
+
+    solved = sum(1 for v in cam_coords.values() if v is not None)
+    mean_err = float(np.nanmean(list(reproj_errors.values()))) if solved else float("nan")
+    print(f"Solved camera coordinates for {solved}/{len(cam_coords)} frames.")
+    print(f"Average 2D reprojection error across solved frames: {mean_err:.2f} px")
+
+    return cam_coords, reproj_errors
 
 
 def view_frame(video_path, frame_idx, mp_cache, gt_data=None, camera=""):

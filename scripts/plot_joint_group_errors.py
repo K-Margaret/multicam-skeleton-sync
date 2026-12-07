@@ -10,8 +10,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-from plot_unified_alignment_errors import METHODS, BODY_ONLY_METHODS, STEREO_METHODS
-from mediapipe_self_reprojection import self_reprojection_errors
+from plot_unified_alignment_errors import (
+    METHODS, BODY_ONLY_METHODS, STEREO_METHODS, self_reprojection_errors,
+)
 
 
 PROJECT = Path(__file__).resolve().parents[1]

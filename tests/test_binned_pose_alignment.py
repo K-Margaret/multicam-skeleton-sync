@@ -10,8 +10,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from analyze_binned_pose_alignment import (compare_poses, fit_and_score_all_frames,
                                            fit_sift_by_bin,
-                                           quartile_labels, rotation_angle_deg)
-from compare_rotation_stability import rotation_cosine
+                                           quartile_labels)
+from rigid_registration import rotation_angle_deg, rotation_cosine
 from extract_binned_mediapipe import frame_bins
 
 

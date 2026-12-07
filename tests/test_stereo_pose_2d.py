@@ -8,8 +8,8 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from estimate_stereo_pose_2d import (fit_essential_pose, knn_ratio_matches,
-                                     rotation_angle_degrees)
+from estimate_stereo_pose_2d import fit_essential_pose, knn_ratio_matches
+from rigid_registration import rotation_angle_deg
 
 
 class StereoPose2DTests(unittest.TestCase):
@@ -30,7 +30,7 @@ class StereoPose2DTests(unittest.TestCase):
                                     {camera: matrix for camera in ("camera1", "camera2")},
                                     {camera: np.zeros(5) for camera in ("camera1", "camera2")},
                                     threshold_px=1., max_iters=2000)
-        self.assertLess(rotation_angle_degrees(fitted["rotation"], rotation), 2.)
+        self.assertLess(rotation_angle_deg(fitted["rotation"], rotation), 2.)
         self.assertGreater(fitted["ransac_inliers"], 230)
 
     def test_symmetric_two_neighbor_ratio_rejects_ambiguous_match(self):
