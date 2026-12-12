@@ -5,8 +5,8 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from fuse_recording02 import fuse_three
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from fuse_multicam import fuse_three
 
 
 def test_three_camera_inverse_transform_and_visibility_average():

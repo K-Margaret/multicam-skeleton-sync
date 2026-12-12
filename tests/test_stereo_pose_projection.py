@@ -7,7 +7,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from evaluate_stereo_pose_projection import (cross_project, cross_project_framewise,
                                              fit_framewise_ransac,
                                              fit_translation_scale)
