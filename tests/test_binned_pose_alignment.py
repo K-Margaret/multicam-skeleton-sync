@@ -7,12 +7,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from analyze_binned_pose_alignment import (compare_poses, fit_and_score_all_frames,
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.analysis.analyze_binned_pose_alignment import (compare_poses, fit_and_score_all_frames,
                                            fit_sift_by_bin,
                                            quartile_labels)
-from rigid_registration import rotation_angle_deg, rotation_cosine
-from extract_binned_mediapipe import frame_bins
+from src.registration.rigid_registration import rotation_angle_deg, rotation_cosine
+from src.pose.extract_binned_mediapipe import frame_bins
 
 
 class BinnedPoseAlignmentTests(unittest.TestCase):

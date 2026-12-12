@@ -6,9 +6,9 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from fuse_skeletons import fuse  # noqa: E402
-from visualize_fused_trajectory import select_keyframes, skeleton_matrix  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.fusion.fuse_skeletons import fuse  # noqa: E402
+from src.visualization.visualize_fused_trajectory import select_keyframes, skeleton_matrix  # noqa: E402
 
 
 class FusionTests(unittest.TestCase):

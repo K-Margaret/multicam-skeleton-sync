@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from multicam_config import calibration_video_paths, video_paths
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.pipeline.multicam_config import calibration_video_paths, video_paths
 
 
 class VideoLayoutTests(unittest.TestCase):

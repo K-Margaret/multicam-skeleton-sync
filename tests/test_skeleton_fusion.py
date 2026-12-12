@@ -6,8 +6,8 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from skeleton_fusion import visibility_weighted_average
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.fusion.skeleton_fusion import visibility_weighted_average
 
 
 class VisibilityFusionTests(unittest.TestCase):

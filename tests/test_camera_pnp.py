@@ -8,8 +8,8 @@ from unittest.mock import patch
 import numpy as np
 import cv2
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from mediapipe_pose import mp_cache_to_camera_coords
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.pose.mediapipe_pose import mp_cache_to_camera_coords
 
 
 class CameraPnPTests(unittest.TestCase):
@@ -53,8 +53,8 @@ class CameraPnPTests(unittest.TestCase):
             seen.append(object_points.copy())
             return True, np.zeros((3, 1)), np.array([[0.], [0.], [5.]])
 
-        with patch("mediapipe_pose.cv2.solvePnPRansac", side_effect=ransac), \
-             patch("mediapipe_pose.cv2.solvePnP", side_effect=refine):
+        with patch("src.pose.mediapipe_pose.cv2.solvePnPRansac", side_effect=ransac), \
+             patch("src.pose.mediapipe_pose.cv2.solvePnP", side_effect=refine):
             coords, _ = mp_cache_to_camera_coords(cache, K, np.zeros(5),
                                                    exclude_face=True)
 

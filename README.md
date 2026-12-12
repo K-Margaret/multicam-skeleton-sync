@@ -12,30 +12,35 @@ results are included in this repository.
 
 ## Code map
 
-All Python source files and command entry points live physically in `src/`.
-`src/multicam_config.py` selects camera-video layouts and output paths;
-`src/process_multicam.py` runs the three-camera pipeline. There are no
+All Python source files and command entry points live physically in `src/`:
+`calibration/` computes camera intrinsics, `pose/` extracts landmarks,
+`registration/` estimates camera transforms, `fusion/` combines skeletons,
+`analysis/` computes quality measurements, `visualization/` renders figures
+and videos, and `pipeline/` coordinates the full workflow. Run commands from
+the repository root with `python -m src.<folder>.<module>`.
+`src/pipeline/multicam_config.py` selects camera-video layouts and output paths;
+`src/pipeline/process_multicam.py` runs the three-camera pipeline. There are no
 `scripts/` wrappers.
 
-- `src/camera_calibration.py` owns checkerboard detection, intrinsic loading,
+- `src/calibration/camera_calibration.py` owns checkerboard detection, intrinsic loading,
   and the `image` and `two-videos` calibration commands.
-- `src/mediapipe_pose.py` owns MediaPipe extraction and the per-camera PnP
+- `src/pose/mediapipe_pose.py` owns MediaPipe extraction and the per-camera PnP
   placement of its 33 world joints.
-- `src/rigid_registration.py` owns 3D RANSAC, ICP, scale normalization, and
+- `src/registration/rigid_registration.py` owns 3D RANSAC, ICP, scale normalization, and
   joint smoothing.
-- `src/estimate_stereo_pose_2d.py` estimates camera rotation and unit
+- `src/registration/estimate_stereo_pose_2d.py` estimates camera rotation and unit
   translation direction from 2D joints or SIFT matches.
-- `src/inspect_segmented_sift_stereo.py` compares 10-frame SIFT stereo
+- `src/analysis/inspect_segmented_sift_stereo.py` compares 10-frame SIFT stereo
   rotation fits with and without MediaPipe person segmentation.
-- `src/extract_binned_mediapipe.py` writes synchronized pose caches;
-  `src/analyze_binned_pose_alignment.py` evaluates 2 s and 5 s bins;
-  `src/stereo_pose_comparison.py` compares global, bin, and framewise poses
+- `src/pose/extract_binned_mediapipe.py` writes synchronized pose caches;
+  `src/analysis/analyze_binned_pose_alignment.py` evaluates 2 s and 5 s bins;
+  `src/analysis/stereo_pose_comparison.py` compares global, bin, and framewise poses
   and can regenerate the rotation-stability report.
-- `src/fuse_skeletons.py` combines aligned 3D joints by visibility;
-  `src/skeleton_fusion.py` contains the shared weighted-average operation;
-  `src/visualize_fused_trajectory.py` embeds their per-frame XYZ vectors;
-  `src/render_trajectory_video.py` puts moving embeddings beside both videos;
-  `src/render_three_skeleton_trajectories.py` compares all three skeletons.
+- `src/fusion/fuse_skeletons.py` combines aligned 3D joints by visibility;
+  `src/fusion/skeleton_fusion.py` contains the shared weighted-average operation;
+  `src/visualization/visualize_fused_trajectory.py` embeds their per-frame XYZ vectors;
+  `src/visualization/render_trajectory_video.py` puts moving embeddings beside both videos;
+  `src/visualization/render_three_skeleton_trajectories.py` compares all three skeletons.
 
 In the analysis scripts, `F` means synchronized frames, `J=33` MediaPipe
 joints, and `N` matched points. `uv` is `(F, J, 2)` in native pixels;
@@ -44,24 +49,24 @@ camera 1 coordinates into camera 2 coordinates.
 
 ## Camera calibration
 
-`src/camera_calibration.py image` demonstrates a constrained one-image
+`src/calibration/camera_calibration.py image` demonstrates a constrained one-image
 checkerboard fit. One image cannot determine unrestricted intrinsics, so the
 script fixes focal-length equality, principal point, skew, and distortion.
 The 2 cm square size is a placeholder until physically measured.
 
 ```bash
-python src/camera_calibration.py image \
+python -m src.calibration.camera_calibration image \
   --image /path/to/checkerboard.heic \
   --out outputs/checkerboard_demo
 ```
 
-`src/camera_calibration.py two-videos` collects distinct board views from each
+`src/calibration/camera_calibration.py two-videos` collects distinct board views from each
 calibration video, calls OpenCV calibration, and saves one intrinsic matrix
 and distortion vector per camera as NumPy arrays. It fixes the third radial
 distortion coefficient by default.
 
 ```bash
-python src/camera_calibration.py two-videos \
+python -m src.calibration.camera_calibration two-videos \
   --camera1-video /path/to/camera1_checkerboard.mov \
   --camera2-video /path/to/camera2_checkerboard.mov \
   --out outputs/video_camera_calibration
@@ -69,17 +74,17 @@ python src/camera_calibration.py two-videos \
 
 ## Stereo skeleton overlays
 
-`src/overlay_first_frame_stereo.py` handles the first frame of a paired
-recording. `src/overlay_all_frames_stereo.py` handles every paired frame
+`src/visualization/overlay_first_frame_stereo.py` handles the first frame of a paired
+recording. `src/visualization/overlay_all_frames_stereo.py` handles every paired frame
 and writes MP4s for both cameras. The full-video script caches pose detections
 so later modes reuse the same 2D joints. `--no-face` omits COCO face joints
 0–4 from drawing and error calculation.
 
 ```bash
-python src/overlay_first_frame_stereo.py --weights /path/to/keypoint_model.pth
-python src/overlay_first_frame_stereo.py --no-face --weights /path/to/keypoint_model.pth
-python src/overlay_all_frames_stereo.py --weights /path/to/keypoint_model.pth
-python src/plot_stereo_error_over_time.py
+python -m src.visualization.overlay_first_frame_stereo --weights /path/to/keypoint_model.pth
+python -m src.visualization.overlay_first_frame_stereo --no-face --weights /path/to/keypoint_model.pth
+python -m src.visualization.overlay_all_frames_stereo --weights /path/to/keypoint_model.pth
+python -m src.analysis.plot_stereo_error_over_time
 ```
 
 Place the two private recordings locally as `camera1.mov` and `camera2.mov`
@@ -99,8 +104,8 @@ joint-sampled RANSAC while holding rotation fixed. Its default
 `max(3, min(6, ceil(valid_joints / 3)))`; set an integer to override it.
 
 ```bash
-python src/overlay_all_frames_stereo.py --ransac-translation
-python src/overlay_all_frames_stereo.py --ransac-translation --ransac_n_points 5
+python -m src.visualization.overlay_all_frames_stereo --ransac-translation
+python -m src.visualization.overlay_all_frames_stereo --ransac-translation --ransac_n_points 5
 ```
 
 The temporal mode averages each 3D joint over frames `t-1`, `t`, and `t+1`
@@ -108,7 +113,7 @@ before the same RANSAC translation fit. It repeats the edge frame at the start
 and end of the video and omits missing 3D joints from each mean.
 
 ```bash
-python src/overlay_all_frames_stereo.py --temporal-average-3d
+python -m src.visualization.overlay_all_frames_stereo --temporal-average-3d
 ```
 
 Both modes save camera overlays, per-frame joint arrays, JSON summaries, and
@@ -120,7 +125,7 @@ not independent 3D pose accuracy. Averaging can blur joints during motion.
 
 ## Fit camera pose from independent 3D skeletons
 
-`src/project_independent_skeletons.py` runs MediaPipe separately on both
+`src/pose/project_independent_skeletons.py` runs MediaPipe separately on both
 videos. Each video's 3D pose is placed in its own camera coordinates with PnP.
 Corresponding MediaPipe joint indices across paired frames then give 3D point
 pairs for a rigid rotation-and-translation RANSAC fit. The resulting camera-1
@@ -130,7 +135,7 @@ fit the transform to the stereo-triangulated `camera1_xyz` and `camera2_xyz`,
 which were already related by the checkerboard transform.
 
 ```bash
-python src/project_independent_skeletons.py \
+python -m src.pose.project_independent_skeletons \
   --recordings assets/recordings \
   --calibration outputs/video_camera_calibration \
   --out outputs/independent_3d_fit
@@ -142,7 +147,7 @@ stage. It uses only MediaPipe joints 11–32 for the PnP RANSAC/refinement and
 the later 3D RANSAC fit, and omits face points from saved joints and videos:
 
 ```bash
-python src/project_independent_skeletons.py \
+python -m src.pose.project_independent_skeletons \
   --no-face \
   --out outputs/independent_3d_fit_no_face
 ```
@@ -162,7 +167,7 @@ camera calibration. Its reprojection errors are in-sample diagnostics.
 After generating `cross_camera_joints.npz`, run:
 
 ```bash
-python src/project_independent_skeletons_icp.py \
+python -m src.pose.project_independent_skeletons_icp \
   --input outputs/independent_3d_fit/cross_camera_joints.npz \
   --recordings assets/recordings \
   --calibration outputs/video_camera_calibration \
@@ -186,7 +191,7 @@ The saved 3D arrays are reused, so this step does not rerun MediaPipe.
 To match the two skeletons' **body size separately in each frame**, run:
 
 ```bash
-python src/project_independent_skeletons_icp.py \
+python -m src.pose.project_independent_skeletons_icp \
   --per-frame-scale \
   --compare-to-icp outputs/independent_3d_icp/cross_camera_joints_icp.npz \
   --out outputs/independent_3d_icp_per_frame_scale
@@ -209,12 +214,12 @@ pipeline, start with the `--no-face` PnP output above, then pass it to ICP.
 Using `--no-face` only at the ICP step cannot undo a face-dependent PnP fit:
 
 ```bash
-python src/project_independent_skeletons_icp.py \
+python -m src.pose.project_independent_skeletons_icp \
   --input outputs/independent_3d_fit_no_face/cross_camera_joints.npz \
   --no-face \
   --out outputs/body_only_icp_pnp_no_face
 
-python src/project_independent_skeletons_icp.py \
+python -m src.pose.project_independent_skeletons_icp \
   --input outputs/independent_3d_fit_no_face/cross_camera_joints.npz \
   --no-face --per-frame-scale \
   --out outputs/body_only_scaled_icp_pnp_no_face
@@ -224,7 +229,7 @@ To test whether small 3D joint-location errors explain some of the remaining
 misalignment, run:
 
 ```bash
-python src/optimize_body_skeleton_alignment.py \
+python -m src.registration.optimize_body_skeleton_alignment \
   --input outputs/independent_3d_fit_no_face/cross_camera_joints.npz \
   --baseline-icp outputs/body_only_icp_pnp_no_face/cross_camera_joints_icp.npz \
   --baseline-scaled-icp outputs/body_only_scaled_icp_pnp_no_face/cross_camera_joints_icp.npz \
@@ -244,7 +249,7 @@ body size difference against time. These are pose-model diagnostics, not a
 measurement of anatomically exact joint centers.
 
 To compare the eight saved independent-3D variants on the same body-joint
-errors, run `python src/plot_unified_alignment_errors.py`. It creates
+errors, run `python -m src.analysis.plot_unified_alignment_errors`. It creates
 `outputs/unified_alignment_error_over_time.png` and
 `outputs/unified_alignment_error_summary.json`. If the earlier
 `final_proj/outputs/all_frames_stereo` runs are available, the figure also
@@ -275,7 +280,7 @@ saved in `outputs/unified_depth_motion_masks.npz`. The motion labels come from
 stereo triangulation, so they are estimates rather than independent ground
 truth.
 
-For anatomical error curves, run `python src/plot_joint_group_errors.py`.
+For anatomical error curves, run `python -m src.analysis.plot_joint_group_errors`.
 It saves one PNG per alignment mode, with Yu and Karla panels, in
 `outputs/joint_group_error_plots/`. Each line is the per-frame arithmetic
 mean of available joint pixel errors in a disjoint group: face, left arm and
@@ -293,11 +298,11 @@ lines show stereo triangulation. Both detectors use their own joint sets.
 Run body-part ICP on the PnP cache generated with `--no-face`:
 
 ```bash
-python src/fit_body_part_icp.py \
+python -m src.registration.fit_body_part_icp \
   --input outputs/independent_3d_fit_no_face/cross_camera_joints.npz \
   --out outputs/body_part_icp_pnp_no_face
 
-python src/fit_body_part_icp.py \
+python -m src.registration.fit_body_part_icp \
   --input outputs/independent_3d_fit_no_face/cross_camera_joints.npz \
   --per-frame-scale \
   --out outputs/body_part_icp_scaled_pnp_no_face
@@ -323,11 +328,11 @@ additional 3D correspondences within each body part, then robustly fit one
 shared transform over all frames, run:
 
 ```bash
-python src/fit_body_part_ransac.py \
+python -m src.registration.fit_body_part_ransac \
   --input outputs/independent_3d_fit_no_face/cross_camera_joints.npz \
   --out outputs/body_part_global_ransac_pnp_no_face
 
-python src/fit_body_part_ransac.py \
+python -m src.registration.fit_body_part_ransac \
   --input outputs/independent_3d_fit_no_face/cross_camera_joints.npz \
   --per-frame-scale \
   --out outputs/body_part_global_ransac_scaled_pnp_no_face
@@ -345,11 +350,11 @@ diagnostic and changes the geometric meaning of the fitted transform.
 
 ### Stereo pose directly from 2D correspondences
 
-`src/estimate_stereo_pose_2d.py` estimates two independent camera1-to-camera2
+`src/registration/estimate_stereo_pose_2d.py` estimates two independent camera1-to-camera2
 poses from the recordings and the existing camera intrinsics:
 
 ```bash
-python src/estimate_stereo_pose_2d.py
+python -m src.registration.estimate_stereo_pose_2d
 ```
 
 The **joints** route pairs MediaPipe body landmark numbers 11–32 in both
@@ -377,7 +382,7 @@ To cross-project both independent 3D skeletons with the new 2D-derived
 rotations and measure their 2D joint errors over all 765 paired frames:
 
 ```bash
-python src/evaluate_stereo_pose_projection.py --render
+python -m src.analysis.evaluate_stereo_pose_projection --render
 ```
 
 The original 3D R/T is the baseline. For each 2D method, `fixed_t` substitutes
@@ -417,11 +422,11 @@ MediaPipe 3D skeletons**, and **bin R from MediaPipe 3D skeletons**. The two
 MediaPipe 3D estimates are made separately for each inference mode.
 
 ```bash
-./.venv/bin/python src/extract_binned_mediapipe.py --mode continuous
-./.venv/bin/python src/extract_binned_mediapipe.py --mode reset --bin-seconds 2
-./.venv/bin/python src/extract_binned_mediapipe.py --mode reset --bin-seconds 5
-./.venv/bin/python src/extract_binned_mediapipe.py --mode image
-./.venv/bin/python src/analyze_binned_pose_alignment.py
+./.venv/bin/python -m src.pose.extract_binned_mediapipe --mode continuous
+./.venv/bin/python -m src.pose.extract_binned_mediapipe --mode reset --bin-seconds 2
+./.venv/bin/python -m src.pose.extract_binned_mediapipe --mode reset --bin-seconds 5
+./.venv/bin/python -m src.pose.extract_binned_mediapipe --mode image
+./.venv/bin/python -m src.analysis.analyze_binned_pose_alignment
 ```
 
 Bins have no overlap; the final bin may be shorter. The experiment uses the
@@ -436,7 +441,7 @@ either 3D fit or comparison.
 
 For 2D SIFT, frames are sampled every eight original frames at 1280-pixel
 width. The existing symmetric k=2 nearest-neighbor and 0.75 ratio rule forms
-feature pairs. `src/analyze_binned_pose_alignment.py` creates or reuses
+feature pairs. `src/analysis/analyze_binned_pose_alignment.py` creates or reuses
 `outputs/binned_pose/sift_pairs_stride8.npz`; it contains paired (N, 2)
 native-pixel points, (N,) frame indices, and (N,) descriptor distances.
 Calibrated essential-matrix RANSAC and `recoverPose` fit one
@@ -481,9 +486,9 @@ is not used to assign still/moving labels.
 For a direct five-method comparison on the fresh 2-second pose caches, run:
 
 ```bash
-./.venv/bin/python src/stereo_pose_comparison.py --mode continuous
-./.venv/bin/python src/stereo_pose_comparison.py --mode reset
-./.venv/bin/python src/stereo_pose_comparison.py --mode image
+./.venv/bin/python -m src.analysis.stereo_pose_comparison --mode continuous
+./.venv/bin/python -m src.analysis.stereo_pose_comparison --mode reset
+./.venv/bin/python -m src.analysis.stereo_pose_comparison --mode image
 ```
 
 This fits one pooled global R,T from all MediaPipe 3D body pairs, one R,T within
@@ -531,7 +536,7 @@ measure between two different camera rotations.
 To inspect feature geometry on the person alone, run:
 
 ```bash
-./.venv/bin/python src/inspect_segmented_sift_stereo.py
+./.venv/bin/python -m src.analysis.inspect_segmented_sift_stereo
 ```
 
 This selects 10 evenly spaced synchronized frame pairs from the cached SIFT
@@ -548,7 +553,7 @@ rotation unstable even when many matches pass the epipolar inlier test.
 To exclude the printed upper-chest band before SIFT matching, run:
 
 ```bash
-./.venv/bin/python src/inspect_segmented_sift_stereo.py --exclude-chest-text
+./.venv/bin/python -m src.analysis.inspect_segmented_sift_stereo --exclude-chest-text
 ```
 
 This writes `outputs/binned_pose/analysis/body_sift_10_frames_no_chest_text/`
@@ -580,7 +585,7 @@ To compare rotation stability without using 2D landmark reprojection error
 as a truth measure, run:
 
 ```bash
-./.venv/bin/python src/stereo_pose_comparison.py --rotation-stability-only
+./.venv/bin/python -m src.analysis.stereo_pose_comparison --rotation-stability-only
 ```
 
 This reads the saved 2-second and 5-second fits and writes
@@ -608,13 +613,13 @@ removes that observation. A joint seen by only one camera keeps that position;
 a joint seen by neither is `NaN`. The default uses the 22 body joints (11–32).
 
 ```bash
-./.venv/bin/python src/fuse_skeletons.py --mode global_3d
-./.venv/bin/python src/fuse_skeletons.py --mode frame_3d
-./.venv/bin/python src/fuse_skeletons.py --mode bin_3d
-./.venv/bin/python src/fuse_skeletons.py --mode filtered_global_3d
-./.venv/bin/python src/fuse_skeletons.py --mode sift
-./.venv/bin/python src/fuse_skeletons.py --mode bin_2d_sift --bin-seconds 5
-./.venv/bin/python src/visualize_fused_trajectory.py \
+./.venv/bin/python -m src.fusion.fuse_skeletons --mode global_3d
+./.venv/bin/python -m src.fusion.fuse_skeletons --mode frame_3d
+./.venv/bin/python -m src.fusion.fuse_skeletons --mode bin_3d
+./.venv/bin/python -m src.fusion.fuse_skeletons --mode filtered_global_3d
+./.venv/bin/python -m src.fusion.fuse_skeletons --mode sift
+./.venv/bin/python -m src.fusion.fuse_skeletons --mode bin_2d_sift --bin-seconds 5
+./.venv/bin/python -m src.visualization.visualize_fused_trajectory \
   --input outputs/fused_skeletons/continuous_global_3d.npz
 ```
 
@@ -659,7 +664,7 @@ when no video is available.
 To play the projected trajectory beside both synchronized source videos, run:
 
 ```bash
-./.venv/bin/python src/render_trajectory_video.py
+./.venv/bin/python -m src.visualization.render_trajectory_video
 ```
 
 This writes six H.264 MP4s under
@@ -676,7 +681,7 @@ To compare the fused, camera-1, and aligned camera-2 skeleton trajectories
 at once, run:
 
 ```bash
-./.venv/bin/python src/render_three_skeleton_trajectories.py
+./.venv/bin/python -m src.visualization.render_three_skeleton_trajectories
 ```
 
 This fits each PCA, t-SNE, or UMAP embedding jointly on all three sets of
@@ -696,7 +701,7 @@ Use `--methods pca_3d` for a single video or `--max-frames 120` for a preview.
 Run the complete workflow from the repository root:
 
 ```bash
-./.venv/bin/python src/process_multicam.py
+./.venv/bin/python -m src.pipeline.process_multicam
 ```
 
 The command defaults to the recording02 directory layout and writes under
@@ -719,7 +724,7 @@ triplet, and each sample. Paths can be absolute or relative to the manifest:
 ```
 
 ```bash
-./.venv/bin/python src/process_multicam.py \
+./.venv/bin/python -m src.pipeline.process_multicam \
   --layout manifest --video-manifest /path/to/videos.json \
   --output-root /path/to/results --sequences walk \
   --placement translation_only --model /path/to/pose_landmarker_full.task
@@ -779,12 +784,12 @@ Each point uses its own single-hue light-to-dark time gradation. The MP4s use
 every second original frame by default (about 12 fps); `--stride 1` keeps
 every frame. Change the visualization fusion mode with `--mode bin_3d`, for
 example, or process selected sequences with `--sequences J M`.
-Use `./.venv/bin/python src/process_multicam.py --all-modes` to render
+Use `./.venv/bin/python -m src.pipeline.process_multicam --all-modes` to render
 all eight mode-specific visual sets; completed sets are skipped on reruns.
 The static maps fit the fused series alone; the MP4s fit all four series
 together, so their plotted coordinates are intentionally different. The
 visuals are grouped by output format, so run
-`src/process_multicam.py --mode frame_3d` to render a specific mode.
+`./.venv/bin/python -m src.pipeline.process_multicam --mode frame_3d` to render a specific mode.
 The associated `embeddings.npz`, `shared_embeddings.npz`, and JSON summaries
 remain under the sample's `maps/` and `trajectory/` data folders.
 
@@ -800,14 +805,14 @@ fusion observation counts. The static maps and MP4s are descriptive views of
 estimated skeletons; t-SNE and UMAP axes have no physical units.
 
 To inspect 2D SIFT feature correspondences in the R/T recording, run
-`./.venv/bin/python src/plot_feature_matches.py`. It saves
+`./.venv/bin/python -m src.visualization.plot_feature_matches`. It saves
 green RANSAC inliers and red rejected matches for camera pairs 1–2, 1–3,
 and 2–3, with a combined `overview.png`, under
 `outputs/recording02/plots/feature_matches/`. Counts are recorded in
 `outputs/recording02/rt_feature_match_counts.csv`; coordinates and inlier
 masks are in `outputs/recording02/transforms/rt_sift_correspondences.npz`.
 
-Run `./.venv/bin/python src/plot_multicam_quality.py` for per-sample
+Run `./.venv/bin/python -m src.analysis.plot_multicam_quality` for per-sample
 quality plots. Each mode gets one four-panel framewise pixel-error figure at
 `outputs/recording02/plots/quality/<sequence>/<dimension>_<scope>_<conditions>_cross_camera_pixel_error.png`.
 For example, `3d_global_filtered_cross_camera_pixel_error.png` and
@@ -831,12 +836,12 @@ of accepted body joints below it. The data are in
 are identical across alignment modes because they come from the same
 per-camera visibility and valid 3D observations.
 
-Run `./.venv/bin/python src/reorganize_plots.py` to migrate
+Run `./.venv/bin/python -m src.pipeline.reorganize_plots` to migrate
 older visual files into the format folders. Numerical pose, transform,
 fusion, and embedding files stay in their sample data folders.
 
 For a 3D-to-2D cross-camera video of sample J, run
-`./.venv/bin/python src/render_cross_camera_overlay.py J`.
+`./.venv/bin/python -m src.visualization.render_cross_camera_overlay J`.
 It saves
 `outputs/recording02/plots/videos/J/3d_global_cross_camera_3d_to_2d_overlay.mp4`.
 Each of the three camera panels shows the target camera's detected 2D pose in
@@ -846,7 +851,7 @@ cyan, amber, and magenta. A first-frame preview is under
 The video uses every third source frame to keep the full J clip short.
 
 For each camera's own 3D-to-2D fit overlay, run
-`./.venv/bin/python src/render_own_camera_projection.py J`.
+`./.venv/bin/python -m src.visualization.render_own_camera_projection J`.
 It renders two separate MP4s under `outputs/recording02/plots/videos/J/`:
 `3d_frame_ransac_own_camera_projection.mp4` and
 `3d_frame_least_squares_own_camera_projection.mp4`. Each has camera 1, 2,
@@ -859,7 +864,7 @@ per-frame errors and the RANSAC pose cache are under
 `samples/J/own_camera_projection/`.
 
 To inspect the transferred skeletons directly in camera 1's metric 3D space,
-run `./.venv/bin/python src/render_transferred_skeletons_3d.py J`.
+run `./.venv/bin/python -m src.visualization.render_transferred_skeletons_3d J`.
 It draws camera 1, camera 2→1, camera 3→1, and their visibility-weighted fused
 pose together in oblique and side views with fixed axes. The display axes are
 camera X, camera depth Z, and height −Y so the person appears upright; no
@@ -870,7 +875,7 @@ Use `--mode bin_3d` to inspect another alignment mode.
 
 To compare the RT-recording global camera R/T with one fitted directly from
 J's synchronized 3D poses, run
-`./.venv/bin/python src/compare_subject_fitted_rt.py J --fit-label j_fitted`. It fits one
+`./.venv/bin/python -m src.analysis.compare_subject_fitted_rt J --fit-label j_fitted`. It fits one
 camera 1→2 and camera 1→3 rigid transform from J's visible 3D body joints
 using 0.15 m RANSAC and saves the fitted transforms, fused skeleton,
 cross-camera pixel errors, and a temporal holdout check under
@@ -896,11 +901,11 @@ observed 2D joints and the other cameras' 3D projections; it does not draw a
 fused skeleton.
 First-frame previews are under `outputs/recording02/plots/quality/J/`.
 To stack any two synchronized MP4s, run
-`./.venv/bin/python src/render_rt_side_by_side.py LEFT.mp4 RIGHT.mp4 OUT.mp4`.
+`./.venv/bin/python -m src.visualization.render_rt_side_by_side LEFT.mp4 RIGHT.mp4 OUT.mp4`.
 The command accepts `--preview`, `--scale`, and two label options.
 
 For K, M, Y, and J-Dance, run
-`./.venv/bin/python src/render_subject_rt_comparisons.py`.
+`./.venv/bin/python -m src.visualization.render_subject_rt_comparisons`.
 Pass any other sample keys as positional arguments. The command accepts
 `--pose-mode`, `--pose-root`, and `--reference-transforms` to select the
 placement and reference fit explicitly. It uses
@@ -915,7 +920,7 @@ the three camera-based skeletons. Per-subject fitting and video metadata are
 under `outputs/recording02/samples/<subject>/subject_fitted_global_3d/`.
 
 For a framewise scale check of J's camera-based 3D skeletons, run
-`./.venv/bin/python src/plot_skeleton_scale.py J`.
+`./.venv/bin/python -m src.analysis.plot_skeleton_scale J`.
 It measures 12 major 3D body-bone lengths per camera and plots pairwise median
 length ratios using only bones visible in both cameras. The PNG is
 `outputs/recording02/plots/quality/J/3d_global_camera_skeleton_scale_over_frames.png`;
@@ -926,7 +931,7 @@ for all J alignment modes.
 
 To compare the archived per-frame PnP rotation-and-translation placement with
 translation-only placement, run
-`./.venv/bin/python src/compare_pose_placement.py`.
+`./.venv/bin/python -m src.analysis.compare_pose_placement`.
 It reuses the saved MediaPipe landmarks, fixes the world-to-camera rotation to
 identity, optimizes only the per-frame translation, and refits the global
 inter-camera R/T on the R/T recording. The other sample outputs remain untouched.

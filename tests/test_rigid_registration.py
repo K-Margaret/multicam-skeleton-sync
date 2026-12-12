@@ -7,8 +7,8 @@ from pathlib import Path
 import numpy as np
 import cv2
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from rigid_registration import (
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.registration.rigid_registration import (
     estimate_joint_offsets, fit_rigid, fit_rigid_icp, fit_rigid_ransac,
     gaussian_smooth_joints,
     normalize_skeleton_scale_per_frame,

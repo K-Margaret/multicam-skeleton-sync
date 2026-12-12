@@ -7,9 +7,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from estimate_stereo_pose_2d import fit_essential_pose, knn_ratio_matches
-from rigid_registration import rotation_angle_deg
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.registration.estimate_stereo_pose_2d import fit_essential_pose, knn_ratio_matches
+from src.registration.rigid_registration import rotation_angle_deg
 
 
 class StereoPose2DTests(unittest.TestCase):
