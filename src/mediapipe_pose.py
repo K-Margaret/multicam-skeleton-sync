@@ -1,7 +1,7 @@
 """MediaPipe pose extraction and placement of world landmarks in camera space.
 
 Landmark arrays contain 33 joints. Image coordinates are normalized in the
-MediaPipe cache; PnP converts them to native pixels before estimating a pose.
+MediaPipe cache; camera placement uses their native pixel coordinates.
 """
 
 import glob
@@ -26,11 +26,13 @@ POSE_EDGES = [
 DATA_ROOT = "data"
 
 
-def initialize_pose_model_new(model_complexity=1, is_video=False):
+def initialize_pose_model_new(model_complexity=1, is_video=False,
+                              output_segmentation_masks=False):
     """
     Downloads the correct model (if needed) and initializes the MediaPipe Pose Landmarker.
     - model_complexity: 0 (lite), 1 (full), 2 (heavy)
     - is_video: Set to True for video processing, False for single images.
+    - output_segmentation_masks: Return a person mask with each detection.
     """
     if model_complexity == 0:
         model_name = "pose_landmarker_lite"
@@ -59,6 +61,7 @@ def initialize_pose_model_new(model_complexity=1, is_video=False):
         min_pose_detection_confidence=0.5,
         min_pose_presence_confidence=0.5,
         min_tracking_confidence=0.5,
+        output_segmentation_masks=output_segmentation_masks,
     )
 
     return vision.PoseLandmarker.create_from_options(options)
@@ -336,16 +339,20 @@ def extract_all_poses(
 
 def mp_cache_to_camera_coords(mp_cache: dict, K: np.ndarray,
                               dist_coeffs: np.ndarray, vis_thresh: float = 0.5,
-                              exclude_face: bool = False) -> tuple[dict, dict]:
+                              exclude_face: bool = False,
+                              placement: str = "rotation_translation") -> tuple[dict, dict]:
     """Place MediaPipe world joints into one camera's 3D coordinate system.
 
     ``K`` has shape (3, 3) in native video pixels. Each cache frame contains
     33 normalized 2D joints and 33 world joints in metres. Only joints above
-    ``vis_thresh`` enter PnP; ``exclude_face`` also removes indices 0–10 from
-    that fit. The returned maps associate frame index with (33, 3) camera XYZ
+    ``vis_thresh`` enter the fit; ``exclude_face`` also removes indices 0–10.
+    Translation-only placement fixes the MediaPipe axes to camera axes.
+    The returned maps associate frame index with (33, 3) camera XYZ
     or None, and with one mean own-view pixel reprojection error.
     """
     w, h = mp_cache["video_size"]
+    if placement not in ("rotation_translation", "translation_only"):
+        raise ValueError(f"Unknown placement method: {placement}")
     reproj_thresh = max(8.0, 0.015 * w)  # scales tolerance with video resolution
 
     cam_coords = {}
@@ -360,7 +367,7 @@ def mp_cache_to_camera_coords(mp_cache: dict, K: np.ndarray,
             reproj_errors[idx] = np.nan
             continue
 
-        # Keep only clearly visible landmarks for a stable PnP fit
+        # Keep only clearly visible landmarks for a stable camera placement.
         valid = [i for i, lm in enumerate(lms_2d)
                  if lm["visibility"] > vis_thresh and (not exclude_face or i >= 11)]
         if len(valid) < 6:
@@ -368,7 +375,7 @@ def mp_cache_to_camera_coords(mp_cache: dict, K: np.ndarray,
             reproj_errors[idx] = np.nan
             continue
 
-        # PnP takes N matched 3D/2D points: (N, 3) metres and (N, 2) pixels.
+        # Match N 3D/2D points: (N, 3) metres and (N, 2) pixels.
         img_pts = np.array(
             [[lms_2d[i]["x"] * w, lms_2d[i]["y"] * h] for i in valid],
             dtype=np.float64,
@@ -377,6 +384,43 @@ def mp_cache_to_camera_coords(mp_cache: dict, K: np.ndarray,
             [[lms_world[i]["x"], lms_world[i]["y"], lms_world[i]["z"]] for i in valid],
             dtype=np.float64,
         )
+
+        if placement == "translation_only":
+            from scipy.optimize import least_squares
+
+            pairs = np.triu_indices(len(valid), 1)
+            world_span = np.linalg.norm(obj_pts[pairs[0], :2]
+                                        - obj_pts[pairs[1], :2], axis=1)
+            pixel_span = np.linalg.norm(img_pts[pairs[0]] - img_pts[pairs[1]], axis=1)
+            usable = (world_span > .05) & (pixel_span > 5)
+            depth = (float(np.median(K[0, 0] * world_span[usable] / pixel_span[usable]))
+                     if usable.any() else 2.)
+            depth = float(np.clip(depth, .3, 20.))
+            center_world = np.median(obj_pts, axis=0)
+            center_pixel = np.median(img_pts, axis=0)
+            initial = np.array([((center_pixel[0] - K[0, 2]) / K[0, 0]) * depth
+                                - center_world[0],
+                                ((center_pixel[1] - K[1, 2]) / K[1, 1]) * depth
+                                - center_world[1], depth - center_world[2]])
+            min_depth = max(.01, -float(np.min(obj_pts[:, 2])) + .01)
+            initial[2] = max(initial[2], min_depth + .01)
+
+            def residual(translation):
+                projected, _ = cv2.projectPoints(
+                    obj_pts + translation, np.zeros(3), np.zeros(3), K, dist_coeffs)
+                return (projected.reshape(-1, 2) - img_pts).ravel()
+
+            fitted = least_squares(
+                residual, initial,
+                bounds=([-np.inf, -np.inf, min_depth], [np.inf] * 3),
+                loss="soft_l1", f_scale=15., max_nfev=100)
+            all_world = np.array(
+                [[lm["x"], lm["y"], lm["z"]] for lm in lms_world],
+                dtype=np.float64)
+            cam_coords[idx] = all_world + fitted.x
+            reproj_errors[idx] = float(np.mean(np.linalg.norm(
+                residual(fitted.x).reshape(-1, 2), axis=1)))
+            continue
 
         # Estimate MediaPipe-world -> camera R,t, rejecting inconsistent joints.
         success, rvec, tvec, inliers = cv2.solvePnPRansac(

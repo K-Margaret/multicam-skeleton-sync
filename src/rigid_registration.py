@@ -16,6 +16,17 @@ def rotation_cosine(first: np.ndarray, second: np.ndarray) -> np.ndarray | np.fl
     return np.clip((np.trace(relative, axis1=-2, axis2=-1) - 1.) / 2., -1., 1.)
 
 
+def rotation_identity_distance(first: np.ndarray, second: np.ndarray) -> np.ndarray:
+    """Frobenius distance from ``first @ second.T`` to the 3x3 identity.
+
+    This compares two rotations. ``R @ R.T`` instead only checks whether one
+    matrix is orthogonal and is zero for every valid rotation.
+    """
+    first, second = np.asarray(first), np.asarray(second)
+    relative = first @ np.swapaxes(second, -1, -2)
+    return np.linalg.norm(relative - np.eye(3), axis=(-2, -1))
+
+
 def rotation_angle_deg(first: np.ndarray, second: np.ndarray) -> float:
     """Geodesic angular difference in degrees between individual rotations."""
     return float(np.degrees(np.arccos(rotation_cosine(first, second))))
@@ -101,6 +112,77 @@ def fit_rigid_ransac(source: np.ndarray, target: np.ndarray, *,
         "residual_m": residual,
         "inlier_rms_m": float(np.sqrt(np.mean(residual[best_mask] ** 2))),
     }
+
+
+def mean_rotation(rotations: np.ndarray) -> np.ndarray:
+    """Average (N, 3, 3) frame rotations, then project only the mean to SO(3)."""
+    rotations = np.asarray(rotations, dtype=np.float64)
+    if rotations.ndim != 3 or rotations.shape[1:] != (3, 3) or not len(rotations):
+        raise ValueError("rotations must have shape (N, 3, 3), N >= 1")
+    if not np.isfinite(rotations).all():
+        raise ValueError("rotations must be finite")
+    u, _, vt = np.linalg.svd(rotations.mean(axis=0))
+    return u @ np.diag([1., 1., np.linalg.det(u @ vt)]) @ vt
+
+
+def mean_inlier_frame_poses(rotations: np.ndarray, translations: np.ndarray, *,
+                            max_iters: int = 10, angle_floor_deg: float = 5.,
+                            translation_floor_m: float = .10) -> dict:
+    """Reject outlier frame poses, then average the remaining framewise R,T.
+
+    Each iteration averages the currently retained frame rotations and
+    translations. A frame is dropped when its rotation angle or translation
+    distance exceeds median + 3 robust standard deviations among retained
+    frames. No 3D joint pairs are pooled or refitted in this function.
+    """
+    rotations = np.asarray(rotations, dtype=np.float64)
+    translations = np.asarray(translations, dtype=np.float64)
+    if (rotations.ndim != 3 or rotations.shape[1:] != (3, 3)
+            or translations.shape != (len(rotations), 3)):
+        raise ValueError("Expected (F, 3, 3) rotations and (F, 3) translations")
+    if max_iters < 1 or angle_floor_deg <= 0 or translation_floor_m <= 0:
+        raise ValueError("Iteration count and threshold floors must be positive")
+    valid = np.isfinite(rotations).all((1, 2)) & np.isfinite(translations).all(1)
+    if valid.sum() < 6:
+        raise ValueError("At least six finite frame poses are needed")
+    accepted = valid.copy()
+    history = []
+
+    def deviation(center_r: np.ndarray, center_t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        angles = np.full(len(rotations), np.nan)
+        distances = np.full(len(rotations), np.nan)
+        angles[valid] = np.degrees(np.arccos(rotation_cosine(rotations[valid], center_r)))
+        distances[valid] = np.linalg.norm(translations[valid] - center_t, axis=1)
+        return angles, distances
+
+    def mad_limit(values: np.ndarray, floor: float) -> float:
+        current = values[accepted]
+        median = np.median(current)
+        mad = np.median(np.abs(current - median))
+        return float(max(floor, median + 3. * 1.4826 * mad))
+
+    for iteration in range(max_iters):
+        center_r = mean_rotation(rotations[accepted])
+        center_t = translations[accepted].mean(axis=0)
+        angles, distances = deviation(center_r, center_t)
+        angle_limit = mad_limit(angles, angle_floor_deg)
+        distance_limit = mad_limit(distances, translation_floor_m)
+        updated = accepted & (angles <= angle_limit) & (distances <= distance_limit)
+        history.append({"iteration": iteration + 1, "frames_before": int(accepted.sum()),
+                        "frames_after": int(updated.sum()), "angle_limit_deg": angle_limit,
+                        "translation_limit_m": distance_limit})
+        if updated.sum() < 6 or np.array_equal(updated, accepted):
+            break
+        accepted = updated
+
+    center_r = mean_rotation(rotations[accepted])
+    center_t = translations[accepted].mean(axis=0)
+    angles, distances = deviation(center_r, center_t)
+    return {"rotation": center_r, "translation": center_t,
+            "accepted_frames": accepted, "angle_deg": angles,
+            "translation_distance_m": distances, "history": history,
+            "determinant": float(np.linalg.det(center_r)),
+            "orthogonality_error": float(np.linalg.norm(center_r @ center_r.T - np.eye(3)))}
 
 
 def normalize_skeleton_scale_per_frame(source_frames: np.ndarray,

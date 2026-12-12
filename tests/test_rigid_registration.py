@@ -5,16 +5,39 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import cv2
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from rigid_registration import (
     estimate_joint_offsets, fit_rigid, fit_rigid_icp, fit_rigid_ransac,
     gaussian_smooth_joints,
     normalize_skeleton_scale_per_frame,
+    mean_inlier_frame_poses, rotation_angle_deg, rotation_identity_distance,
 )
 
 
 class RigidRegistrationTests(unittest.TestCase):
+    def test_inlier_frame_mean_rejects_bad_poses_and_returns_proper_rotation(self):
+        rng = np.random.default_rng(42)
+        true_rotation, _ = cv2.Rodrigues(np.array([.08, -.12, .03]))
+        true_translation = np.array([.5, -.2, .15])
+        rotations = np.stack([
+            cv2.Rodrigues(rng.normal(scale=.008, size=3))[0] @ true_rotation
+            for _ in range(60)])
+        translations = true_translation + rng.normal(scale=.008, size=(60, 3))
+        bad_rotation, _ = cv2.Rodrigues(np.array([0., .9, 0.]))
+        rotations[::10] = bad_rotation @ true_rotation
+        translations[::10] += np.array([1.5, 0., 0.])
+
+        result = mean_inlier_frame_poses(rotations, translations)
+        self.assertLess(rotation_angle_deg(result["rotation"], true_rotation), 1.)
+        np.testing.assert_allclose(result["translation"], true_translation, atol=.02)
+        self.assertTrue(np.all(~result["accepted_frames"][::10]))
+        self.assertAlmostEqual(result["determinant"], 1., places=10)
+        self.assertLess(result["orthogonality_error"], 1e-10)
+        self.assertLess(rotation_identity_distance(result["rotation"], true_rotation), .025)
+        self.assertAlmostEqual(rotation_identity_distance(true_rotation, true_rotation), 0.)
+
     def test_ransac_recovers_pose_despite_outliers(self):
         rng = np.random.default_rng(17)
         source = rng.normal(size=(70, 3))

@@ -1,4 +1,4 @@
-"""Compare SIFT and MediaPipe global, 2 s bin, and framewise stereo poses.
+"""Compare SIFT and MediaPipe pooled, frame-mean, bin, and framewise poses.
 
 Every pose maps camera-1 3D joints into camera 2, and its inverse maps
 camera-2 3D joints into camera 1. Pixel errors compare those cross-projections
@@ -24,26 +24,31 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from rigid_registration import fit_rigid_ransac, rotation_cosine  # noqa: E402
+from rigid_registration import (  # noqa: E402
+    fit_rigid_ransac, mean_inlier_frame_poses, rotation_cosine,
+    rotation_identity_distance,
+)
 from camera_calibration import load_intrinsics  # noqa: E402
 from analyze_binned_pose_alignment import (  # noqa: E402
     load_cache, motion_series,
 )
-from estimate_stereo_pose_2d import fit_essential_pose  # noqa: E402
+from estimate_stereo_pose_2d import fit_essential_pose, save_feature_preview  # noqa: E402
 from evaluate_stereo_pose_projection import (  # noqa: E402
     cross_project_framewise, fit_translation_scale,
 )
 from extract_binned_mediapipe import frame_bins  # noqa: E402
 
-METHODS = ("sift", "global_3d", "bin_3d", "frame_3d")
+METHODS = ("sift", "global_3d", "filtered_global_3d", "bin_3d", "frame_3d")
 LABELS = {
     "sift": "global 2D SIFT R + fixed MP3D scale",
     "global_3d": "global MediaPipe 3D R,T",
+    "filtered_global_3d": "inlier-frame mean MediaPipe 3D R,T",
     "bin_3d": "2 s bin MediaPipe 3D R,T",
     "frame_3d": "framewise MediaPipe 3D R,T",
 }
 COLORS = {"sift": "#dc2626", "global_3d": "#52525b",
-          "bin_3d": "#2563eb", "frame_3d": "#ea580c"}
+          "filtered_global_3d": "#7c3aed", "bin_3d": "#2563eb",
+          "frame_3d": "#ea580c"}
 
 
 def direction_cosine(first: np.ndarray, second: np.ndarray) -> np.ndarray:
@@ -71,12 +76,14 @@ def masked_mean(values: np.ndarray, mask: np.ndarray, axis: int) -> np.ndarray:
 
 def fit_3d_poses(cache: dict, mask: np.ndarray, bins: list[tuple[int, int]],
                  threshold_m: float, global_iters: int,
-                 frame_iters: int) -> tuple[dict, dict]:
-    """Fit three 3D RANSAC models on the same (F, 33) body-joint mask.
+                 frame_iters: int) -> tuple[dict, dict, dict]:
+    """Fit pooled, bin, framewise, and outlier-filtered mean 3D poses.
 
     Camera XYZ arrays are (F, 33, 3) in metres. Returned rotations are
     (F, 3, 3), translations (F, 3), and joint inlier masks (F, 33).
-    Global and bin poses are repeated across the frames they govern.
+    Global and bin poses are repeated across the frames they govern. The
+    filtered global pose rejects outlying frame poses, then averages the
+    remaining framewise R,T. Its final R,T are constant over all frames.
     """
     source = cache["camera1_camera_xyz"]
     target = cache["camera2_camera_xyz"]
@@ -118,12 +125,21 @@ def fit_3d_poses(cache: dict, mask: np.ndarray, bins: list[tuple[int, int]],
         inliers["frame_3d"][frame, local_mask] = fit["inliers"]
         if (frame + 1) % 100 == 0 or frame + 1 == count:
             print(f"Fitted framewise 3D pose {frame + 1}/{count}", flush=True)
-    return poses, inliers
+    filtered = mean_inlier_frame_poses(poses["frame_3d"]["R"],
+                                       poses["frame_3d"]["t"])
+    poses["filtered_global_3d"]["R"][:] = filtered["rotation"]
+    poses["filtered_global_3d"]["t"][:] = filtered["translation"]
+    residual = np.linalg.norm(source @ filtered["rotation"].T
+                              + filtered["translation"] - target, axis=2)
+    inliers["filtered_global_3d"] = mask & (residual <= threshold_m)
+    print(f"Inlier-frame mean 3D pose: {filtered['accepted_frames'].sum()}/{count} "
+          f"frames retained, det(R)={filtered['determinant']:.8f}", flush=True)
+    return poses, inliers, filtered
 
 
 def fit_sift_pose(pairs_path: Path, matrices: dict, distortion: dict,
                   continuous: dict, mask: np.ndarray,
-                  threshold_px: float, iterations: int) -> tuple[dict, dict]:
+                  threshold_px: float, iterations: int) -> tuple[dict, dict, dict]:
     """Fit SIFT R and t direction, then one MP3D-derived metric magnitude.
 
     SIFT pairs are (N, 2) native image pixels with (N,) frame indices.
@@ -148,7 +164,9 @@ def fit_sift_pose(pairs_path: Path, matrices: dict, distortion: dict,
                "sift_positive_depth_matches": int(fit["positive_depth"]),
                "translation_scale_m_from_continuous_mediapipe_3d": magnitude,
                "translation_is_independent_of_mediapipe": False}
-    return pose, details
+    full_inliers = np.zeros(len(pairs["frame"]), bool)
+    full_inliers[selected] = fit["ransac_inlier_mask"]
+    return pose, details, {"pairs": pairs, "ransac_inliers": full_inliers}
 
 
 def analyze(cache: dict, poses: dict, inliers: dict, mask: np.ndarray,
@@ -184,8 +202,8 @@ def analyze(cache: dict, poses: dict, inliers: dict, mask: np.ndarray,
             + poses[method]["t"][:, None, :] - target, axis=2) <= threshold_m
         if method == "sift":
             inliers[method] = mask & consistency
-        # RANSAC's fit mask is retained for 3D methods. SIFT has no skeleton
-        # RANSAC mask, so its subset means 3D residual under the same threshold.
+        # Pooled/bin/frame fits retain joint RANSAC masks. The inlier-frame
+        # mean and SIFT use a same-threshold 3D residual subset.
         errors[method] = {
             "joint_px": stacked,
             "all_mean_px": masked_mean(stacked, common[..., None] & np.ones((1, 1, 2), bool), axis=(1, 2)),
@@ -206,7 +224,8 @@ def analyze(cache: dict, poses: dict, inliers: dict, mask: np.ndarray,
 def save_results(out: Path, mode: str, cache: dict, bins: list[tuple[int, int]],
                  poses: dict, inliers: dict, errors: dict, fit_mask: np.ndarray,
                  common: np.ndarray,
-                 sift_details: dict, motion: np.ndarray) -> dict:
+                 sift_details: dict, motion: np.ndarray, filtered: dict,
+                 feature_previews: list[dict]) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     fps = float(cache["fps"])
     count = len(cache["frames"])
@@ -217,6 +236,8 @@ def save_results(out: Path, mode: str, cache: dict, bins: list[tuple[int, int]],
         key = f"{first}_vs_{second}"
         pair_values[key] = {
             "rotation_cosine": rotation_cosine(poses[first]["R"], poses[second]["R"]),
+            "relative_identity_distance": rotation_identity_distance(
+                poses[first]["R"], poses[second]["R"]),
             "translation_direction_cosine": direction_cosine(
                 poses[first]["t"], poses[second]["t"]),
         }
@@ -236,6 +257,8 @@ def save_results(out: Path, mode: str, cache: dict, bins: list[tuple[int, int]],
             row[f"{name}_rotation_cosine"] = float(metrics["rotation_cosine"][frame])
             row[f"{name}_rotation_angle_deg"] = float(np.degrees(np.arccos(
                 metrics["rotation_cosine"][frame])))
+            row[f"{name}_relative_identity_distance"] = float(
+                metrics["relative_identity_distance"][frame])
             row[f"{name}_translation_direction_cosine"] = float(
                 metrics["translation_direction_cosine"][frame])
         per_frame.append(row)
@@ -267,8 +290,28 @@ def save_results(out: Path, mode: str, cache: dict, bins: list[tuple[int, int]],
                "common_evaluation_body_joint_pairs": int(common.sum()),
                "common_evaluation_pixel_observations": int(2 * common.sum()),
                "evaluation": "In-sample cross-camera projection against MediaPipe 2D detections; no anatomical ground truth",
-               "inlier_subsets": "3D RANSAC fit inliers for MediaPipe poses; same-threshold 3D residual subset for SIFT hybrid. Method-specific selection biases inlier scores.",
-               "sift": sift_details, "methods": {}, "rotation_pairs": {}}
+               "inlier_subsets": "3D RANSAC fit inliers for pooled/bin/frame poses; same-threshold 3D residual subset for inlier-frame mean and SIFT. Method-specific selection biases inlier scores.",
+               "sift": sift_details, "sift_feature_previews": feature_previews,
+               "filtered_global_3d": {
+                   "accepted_frames": int(filtered["accepted_frames"].sum()),
+                   "finite_frame_poses": int(np.isfinite(filtered["angle_deg"]).sum()),
+                   "rotation_determinant": filtered["determinant"],
+                   "rotation_orthogonality_error": filtered["orthogonality_error"],
+                   "iterations": filtered["history"],
+                   "frame_rotation_angle_deg": summarize(filtered["angle_deg"]),
+                   "frame_translation_distance_m": summarize(
+                       filtered["translation_distance_m"]),
+               }, "methods": {}, "rotation_pairs": {}}
+    pooled_t = poses["global_3d"]["t"][0]
+    filtered_t = filtered["translation"]
+    summary["global_3d_translation_comparison"] = {
+        "pooled_global_t_m": pooled_t.tolist(),
+        "inlier_frame_mean_t_m": filtered_t.tolist(),
+        "euclidean_difference_m": float(np.linalg.norm(pooled_t - filtered_t)),
+        "direction_cosine": float(direction_cosine(pooled_t, filtered_t)),
+        "rotation_difference_deg": float(np.degrees(np.arccos(rotation_cosine(
+            poses["global_3d"]["R"][0], filtered["rotation"])))),
+    }
     for method in METHODS:
         metric = errors[method]
         all_joint = common[..., None] & np.ones((1, 1, 2), bool)
@@ -290,12 +333,16 @@ def save_results(out: Path, mode: str, cache: dict, bins: list[tuple[int, int]],
         summary["rotation_pairs"][name] = {
             "rotation_cosine": summarize(cosine),
             "rotation_angle_deg": summarize(np.degrees(np.arccos(cosine))),
+            "relative_identity_distance": summarize(metrics["relative_identity_distance"]),
             "translation_direction_cosine": summarize(
                 metrics["translation_direction_cosine"]),
         }
     (out / f"{mode}_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     arrays = {"frames": cache["frames"], "fps": np.array(fps),
               "common_evaluation_mask": common, "body_fit_mask": fit_mask,
+              "filtered_global_3d_accepted_frames": filtered["accepted_frames"],
+              "filtered_global_3d_frame_rotation_angle_deg": filtered["angle_deg"],
+              "filtered_global_3d_frame_translation_distance_m": filtered["translation_distance_m"],
               "bin_start_frames": np.array([start for start, _ in bins]),
               "bin_stop_frames_exclusive": np.array([stop for _, stop in bins])}
     for method in METHODS:
@@ -307,7 +354,7 @@ def save_results(out: Path, mode: str, cache: dict, bins: list[tuple[int, int]],
 
 
 def save_figures(out: Path, mode: str, cache: dict, errors: dict,
-                 poses: dict, motion: np.ndarray) -> None:
+                 poses: dict, motion: np.ndarray, filtered: dict) -> None:
     time = cache["frames"] / float(cache["fps"])
     fig, axes = plt.subplots(3, 1, figsize=(16, 11), sharex=True)
     for method in METHODS:
@@ -327,9 +374,9 @@ def save_figures(out: Path, mode: str, cache: dict, errors: dict,
         axis.grid(alpha=.25)
     for axis in axes[:2]:
         axis.legend(ncol=2, fontsize=8)
-    fig.suptitle(f"{mode}: all-frame cross-projection of four stereo poses")
+    fig.suptitle(f"{mode}: all-frame cross-projection of five stereo poses")
     fig.text(.055, .012,
-             "SIFT translation magnitude is fitted once from continuous MediaPipe 3D; all four poses are scored against MediaPipe 2D, "
+             "SIFT translation magnitude is fitted once from continuous MediaPipe 3D; all five poses are scored against MediaPipe 2D, "
              "including frames used to fit them. Lower in-sample error does not establish a more accurate physical camera pose.",
              fontsize=9)
     fig.tight_layout(rect=(0, .035, 1, .965))
@@ -351,11 +398,49 @@ def save_figures(out: Path, mode: str, cache: dict, errors: dict,
     for axis in axes:
         axis.grid(alpha=.25)
         axis.legend(ncol=2, fontsize=8)
-    fig.suptitle(f"{mode}: pairwise rotation agreement for all four methods")
+    fig.suptitle(f"{mode}: pairwise rotation agreement for all five methods")
     fig.text(.055, .012, "Cosine = [trace(Ra Rb^T) - 1]/2. Agreement between fitted rotations does not identify ground truth.",
              fontsize=9)
     fig.tight_layout(rect=(0, .04, 1, .95))
     fig.savefig(out / f"{mode}_rotation_cosine_over_time.png", dpi=160)
+    plt.close(fig)
+
+    fig, axis = plt.subplots(figsize=(16, 5))
+    for method in METHODS[1:]:
+        distance = rotation_identity_distance(poses["sift"]["R"], poses[method]["R"])
+        axis.plot(time, distance, label=f"SIFT vs {method}", color=COLORS[method],
+                  linewidth=1.2)
+    axis.set(xlabel="Time (s)", ylabel="Frobenius distance to identity",
+             title="Relative rotation: ||R_SIFT R_3D^T - I||; zero means agreement")
+    axis.legend(ncol=2)
+    axis.grid(alpha=.25)
+    fig.tight_layout()
+    fig.savefig(out / f"{mode}_rotation_identity_distance_over_time.png", dpi=160)
+    plt.close(fig)
+
+    accepted = filtered["accepted_frames"]
+    fig, axes = plt.subplots(2, 1, figsize=(16, 8), sharex=True)
+    for name, center in (("pooled global", "global_3d"),
+                         ("inlier-frame mean", "filtered_global_3d")):
+        angles = np.degrees(np.arccos(rotation_cosine(
+            poses["frame_3d"]["R"], poses[center]["R"])))
+        distances = np.linalg.norm(poses["frame_3d"]["t"] - poses[center]["t"], axis=1)
+        color = COLORS[center]
+        axes[0].plot(time, angles, color=color, linewidth=1, label=name)
+        axes[1].plot(time, distances, color=color, linewidth=1, label=name)
+    for axis, values in ((axes[0], filtered["angle_deg"]),
+                         (axes[1], filtered["translation_distance_m"])):
+        rejected = np.isfinite(values) & ~accepted
+        axis.scatter(time[rejected], values[rejected], color="#dc2626", marker="x",
+                     s=22, label="rejected frame")
+        axis.grid(alpha=.25)
+        axis.legend(ncol=3)
+    axes[0].set_ylabel("Rotation difference (degrees)")
+    axes[1].set_ylabel("Translation difference (m)")
+    axes[1].set_xlabel("Time (s)")
+    fig.suptitle(f"{mode}: framewise 3D poses compared with both global 3D fits")
+    fig.tight_layout()
+    fig.savefig(out / f"{mode}_frame_pose_outliers.png", dpi=160)
     plt.close(fig)
 
 
@@ -517,6 +602,10 @@ def main() -> None:
     parser.add_argument("--sift-pairs", type=Path,
                         default=ROOT / "outputs/binned_pose/sift_pairs_stride8.npz",
                         help=".npz SIFT matches produced by analyze_binned_pose_alignment.py")
+    parser.add_argument("--recordings", type=Path, default=ROOT / "assets/recordings",
+                        help="Synchronized videos used for SIFT match previews")
+    parser.add_argument("--sift-preview-frames", type=int, default=6,
+                        help="Number of evenly spaced matched frames to draw")
     parser.add_argument("--calibration", type=Path,
                         default=ROOT / "outputs/video_camera_calibration")
     parser.add_argument("--out", type=Path,
@@ -535,7 +624,7 @@ def main() -> None:
         return
     if (args.threshold_m <= 0 or args.global_ransac_iters < 1
             or args.frame_ransac_iters < 1 or args.sift_threshold_px <= 0
-            or args.sift_ransac_iters < 1):
+            or args.sift_ransac_iters < 1 or args.sift_preview_frames < 1):
         parser.error("RANSAC thresholds and iteration counts must be positive")
     # Each cache has F synchronized frames, (F, 33, 2) image pixels,
     # (F, 33, 3) MediaPipe world XYZ and PnP camera XYZ. Camera 1 and 2
@@ -557,21 +646,30 @@ def main() -> None:
         args.calibration, args.camera2_calibration_width,
         args.camera2_video_width)
     # The SIFT pose has one R and one scaled t, repeated to (F, 3, 3)/(F, 3).
-    sift_pose, sift_details = fit_sift_pose(
+    sift_pose, sift_details, sift_features = fit_sift_pose(
         args.sift_pairs, matrices, distortion, continuous, mask,
         args.sift_threshold_px, args.sift_ransac_iters)
+    # Preview complete same-frame match sets, including global SIFT RANSAC outliers.
+    available = np.unique(sift_features["pairs"]["frame"])
+    preview_indices = np.unique(np.rint(np.linspace(
+        0, len(available) - 1, min(args.sift_preview_frames, len(available)))).astype(int))
+    preview_rows = [save_feature_preview(
+        args.recordings, sift_features["pairs"], sift_features["ransac_inliers"],
+        args.out / "sift_feature_matches" / f"frame_{int(available[index]):04d}.png",
+        width=1280, frame=int(available[index])) for index in preview_indices]
     # Fit global, 2 s bin, and independent framewise 3D R,t on the same mask.
-    poses, inliers = fit_3d_poses(cache, mask, bins, args.threshold_m,
-                                  args.global_ransac_iters,
-                                  args.frame_ransac_iters)
+    poses, inliers, filtered = fit_3d_poses(cache, mask, bins, args.threshold_m,
+                                          args.global_ransac_iters,
+                                          args.frame_ransac_iters)
     poses["sift"] = sift_pose
     # common: (F, 33); exclude any joint with invalid projection in any method.
     errors, common = analyze(cache, poses, inliers, mask, matrices, distortion,
                               args.threshold_m)
     motion, _ = motion_series(continuous)
     summary = save_results(args.out, args.mode, cache, bins, poses, inliers,
-                            errors, mask, common, sift_details, motion)
-    save_figures(args.out, args.mode, cache, errors, poses, motion)
+                            errors, mask, common, sift_details, motion, filtered,
+                            preview_rows)
+    save_figures(args.out, args.mode, cache, errors, poses, motion, filtered)
     print(json.dumps({"mode": args.mode,
                       "summary": str(args.out / f"{args.mode}_summary.json"),
                       "mean_pixel_error_all": {

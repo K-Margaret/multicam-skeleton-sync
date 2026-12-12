@@ -138,20 +138,24 @@ def fit_essential_pose(pairs: dict, selected: np.ndarray, matrices: dict,
         threshold_px: scalar RANSAC threshold in pixels; max_iters: scalar.
 
     Returns a dict with essential (3, 3), rotation (3, 3),
-    translation_unit (3,), pose_inliers (M,), and scalar counts/focal_px.
+    translation_unit (3,), RANSAC and pose inlier masks (M,), and scalar
+    counts/focal_px.
     The unit translation is only a direction; 2D pairs cannot set its scale.
     """
-    # Each array is (M, 2): undistorted, normalized camera coordinates.
+    # Select the pairs entering this fit; OpenCV chooses RANSAC trials internally.
+    # Each (M, 2) output represents an undistorted ray (x, y, 1).
     camera1_normalized = normalized_points(
         pairs["camera1"][selected], matrices["camera1"], distortion["camera1"])
     camera2_normalized = normalized_points(
         pairs["camera2"][selected], matrices["camera2"], distortion["camera2"])
     if len(camera1_normalized) < 8:
         raise ValueError("At least eight 2D correspondences are required")
+
     # focal: scalar pixels. Convert the pixel RANSAC threshold to normalized
     # units because OpenCV sees the already-undistorted normalized points.
     focal = np.mean([matrices[camera][axis, axis]
                      for camera in CAMERAS for axis in (0, 1)])
+
     # essential: (3, 3) or stacked (3*K, 3);
     # ransac_mask: (M, 1) inlier flags from the 2D epipolar fit.
     essential, ransac_mask = cv2.findEssentialMat(
@@ -173,6 +177,7 @@ def fit_essential_pose(pairs: dict, selected: np.ndarray, matrices: dict,
         if best_pose is None or positive_depth_count > best_pose["positive_depth"]:
             best_pose = {"essential": candidate_E, "rotation": rotation,
                          "translation_unit": translation.ravel(),
+                         "ransac_inlier_mask": ransac_mask.ravel() > 0,
                          "ransac_inliers": int(np.count_nonzero(ransac_mask)),
                          "positive_depth": int(positive_depth_count),
                          "pose_inliers": cheirality_mask.ravel() > 0,
@@ -218,9 +223,17 @@ def essential_from_pose(rotation: np.ndarray, translation: np.ndarray) -> np.nda
 
 
 def save_feature_preview(recordings: Path, pairs: dict, inliers: np.ndarray,
-                         out: Path, width: int = 960) -> None:
-    """Draw first-frame SIFT matches; ``inliers`` is (N,) for (N, 2) pairs."""
-    frame = int(pairs["frame"][0])
+                         out: Path, width: int = 960,
+                         frame: int | None = None) -> dict:
+    """Draw same-frame SIFT pairs: green RANSAC inliers, red outliers.
+
+    ``inliers`` must align with the full (N, 2) pair arrays. Counts describe
+    every match on the selected frame, not a sampled subset of lines.
+    """
+    if frame is None:
+        frame = int(pairs["frame"][0])
+    if len(inliers) != len(pairs["frame"]):
+        raise ValueError("Inlier mask and feature pairs must have the same length")
     images = []
     scales = []
     for camera in CAMERAS:
@@ -238,15 +251,24 @@ def save_feature_preview(recordings: Path, pairs: dict, inliers: np.ndarray,
     canvas = np.zeros((height, sum(image.shape[1] for image in images), 3), np.uint8)
     canvas[:images[0].shape[0], :images[0].shape[1]] = images[0]
     canvas[:images[1].shape[0], images[0].shape[1]:] = images[1]
-    selected = np.flatnonzero((pairs["frame"] == frame) & inliers)[:40]
+    selected = np.flatnonzero(pairs["frame"] == frame)
     for index in selected:
         first = tuple(np.rint(pairs["camera1"][index] * scales[0]).astype(int))
         second_xy = np.rint(pairs["camera2"][index] * scales[1]).astype(int)
         second = (int(second_xy[0] + images[0].shape[1]), int(second_xy[1]))
-        cv2.line(canvas, first, second, (40, 220, 40), 1, cv2.LINE_AA)
-        cv2.circle(canvas, first, 3, (40, 220, 40), -1)
-        cv2.circle(canvas, second, 3, (40, 220, 40), -1)
+        color = (40, 210, 40) if inliers[index] else (40, 40, 230)
+        cv2.line(canvas, first, second, color, 1, cv2.LINE_AA)
+        cv2.circle(canvas, first, 3, color, 1, cv2.LINE_AA)
+        cv2.circle(canvas, second, 3, color, 1, cv2.LINE_AA)
+    kept = int(inliers[selected].sum())
+    title = f"Frame {frame} | RANSAC inliers {kept}/{len(selected)} | green=inlier red=outlier"
+    cv2.rectangle(canvas, (0, 0), (min(len(title) * 11, canvas.shape[1]), 36), (0, 0, 0), -1)
+    cv2.putText(canvas, title, (8, 25), cv2.FONT_HERSHEY_SIMPLEX, .65,
+                (255, 255, 255), 2, cv2.LINE_AA)
+    out.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(out), canvas)
+    return {"frame": frame, "matches": int(len(selected)), "inliers": kept,
+            "outliers": int(len(selected) - kept), "path": str(out)}
 
 
 def read_reference_pose(path: Path) -> dict:
@@ -364,7 +386,7 @@ def main() -> None:
         fitted_poses["joints"]["translation_unit"],
         fitted_poses["features"]["translation_unit"])
     save_feature_preview(args.recordings, pairs["features"],
-                         fitted_poses["features"]["pose_inliers"],
+                         fitted_poses["features"]["ransac_inlier_mask"],
                          args.out / "feature_matches_preview.png")
     fig.suptitle("2D stereo epipolar residuals using one camera pose per method")
     fig.tight_layout()

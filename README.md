@@ -19,10 +19,16 @@ results are included in this repository.
   joint smoothing.
 - `scripts/estimate_stereo_pose_2d.py` estimates camera rotation and unit
   translation direction from 2D joints or SIFT matches.
+- `scripts/inspect_segmented_sift_stereo.py` compares 10-frame SIFT stereo
+  rotation fits with and without MediaPipe person segmentation.
 - `scripts/extract_binned_mediapipe.py` writes synchronized pose caches;
   `scripts/analyze_binned_pose_alignment.py` evaluates 2 s and 5 s bins;
   `scripts/stereo_pose_comparison.py` compares global, bin, and framewise poses
   and can regenerate the rotation-stability report.
+- `scripts/fuse_skeletons.py` combines aligned 3D joints by visibility;
+  `scripts/visualize_fused_trajectory.py` embeds their per-frame XYZ vectors;
+  `scripts/render_trajectory_video.py` puts moving embeddings beside both videos;
+  `scripts/render_three_skeleton_trajectories.py` compares all three skeletons.
 
 In the analysis scripts, `F` means synchronized frames, `J=33` MediaPipe
 joints, and `N` matched points. `uv` is `(F, J, 2)` in native pixels;
@@ -465,7 +471,7 @@ truth; the 2D motion proxy can understate movement mainly along depth.
 The depth diagnostic also depends on the estimated 3D skeleton and PnP, so it
 is not used to assign still/moving labels.
 
-For a direct four-method comparison on the fresh 2-second pose caches, run:
+For a direct five-method comparison on the fresh 2-second pose caches, run:
 
 ```bash
 ./.venv/bin/python scripts/stereo_pose_comparison.py --mode continuous
@@ -473,9 +479,16 @@ For a direct four-method comparison on the fresh 2-second pose caches, run:
 ./.venv/bin/python scripts/stereo_pose_comparison.py --mode image
 ```
 
-This fits one global R,T from all MediaPipe 3D body pairs, one R,T within each
-nonoverlapping 2-second bin, and one R,T per synchronized frame. It also fits
-one global R and unit translation direction from the cached 2D SIFT matches.
+This fits one pooled global R,T from all MediaPipe 3D body pairs, one R,T within
+each nonoverlapping 2-second bin, and one R,T per synchronized frame. It also
+forms a second global R,T from the framewise estimates: average the current
+frame rotations and translations, reject frames with large angular or
+translation deviations using median/MAD thresholds, then average the retained
+frame estimates again. Repeat until the retained set is stable. SVD projects
+only the final mean matrix to a valid rotation with determinant +1; individual
+frame estimates are not changed. The single resulting R,T is applied to every
+frame. No pooled 3D-joint RANSAC is rerun for this mean method. It also fits one
+global R and unit translation direction from the cached 2D SIFT matches.
 Since essential-matrix stereo cannot determine translation magnitude, the
 SIFT pose uses a single magnitude estimated from the **continuous MediaPipe
 3D** body pairs. That magnitude is frozen for all modes and frames; the SIFT
@@ -485,8 +498,9 @@ Each pose sends camera 1's 3D joints into camera 2 and camera 2's 3D joints
 into camera 1, using the same body joints valid in all three inference modes.
 The main score is the mean distance in pixels to the detected 2D joints,
 averaged across both directions for every frame. A secondary score uses each
-3D fit's RANSAC inliers. For SIFT, that subset means joints whose 3D residual
-under the hybrid SIFT pose is at most 0.15 m; SIFT's own RANSAC inliers are
+3D fit's RANSAC inliers. For the inlier-frame mean and SIFT poses, the subset
+means joints
+whose 3D residual under the hybrid SIFT pose is at most 0.15 m; SIFT's own RANSAC inliers are
 image **features**, not skeleton joints. The method-specific inlier scores
 select different joints and should not be used as a fair ranking. All scores
 use frames included in fitting, and MediaPipe 2D joints are the reference,
@@ -494,12 +508,54 @@ not anatomical ground truth.
 
 Results are in `outputs/binned_pose/analysis/four_pose_comparison/`: each mode
 has `*_per_frame.csv`, `*_per_bin.csv`, `*_summary.json`, `*_transforms.npz`,
-`*_pixel_error_over_time.png`, and `*_rotation_cosine_over_time.png`. The CSV
-includes each camera's error separately, all-joint and inlier-only means,
-inlier counts, and all six pairwise SO(3) rotation cosines and translation
-direction cosines. Rotation cosine is
+`*_pixel_error_over_time.png`, `*_rotation_cosine_over_time.png`,
+`*_rotation_identity_distance_over_time.png`, and `*_frame_pose_outliers.png`.
+The `sift_feature_matches/` folder contains evenly spaced synchronized frame
+pairs with green global-RANSAC inlier matches and red outliers. The CSV includes
+each camera's error separately, all-joint and inlier-only means, inlier counts,
+pairwise SO(3) rotation cosines, relative-rotation distances to identity, and
+translation direction cosines. Rotation cosine is
 `[trace(Ra @ Rb.T) - 1] / 2`; one means the two fitted rotations agree, not
-that either is the physical camera rotation.
+that either is the physical camera rotation. The alternative identity distance
+is `||Ra @ Rb.T - I||_F`; zero means agreement. `||R @ R.T - I||_F` instead checks
+only whether one estimated rotation is orthogonal, so it is not a similarity
+measure between two different camera rotations.
+
+To inspect feature geometry on the person alone, run:
+
+```bash
+./.venv/bin/python scripts/inspect_segmented_sift_stereo.py
+```
+
+This selects 10 evenly spaced synchronized frame pairs from the cached SIFT
+frame indices. MediaPipe segments the person independently in each camera;
+SIFT detects and matches features only inside the person masks. One calibrated
+essential-matrix RANSAC fit pools those 10 frames and saves `body_sift_R_12.npy`
+and the unit translation direction. The script also fits the unmasked matches
+from exactly the same 10 frames. `outputs/binned_pose/analysis/body_sift_10_frames/`
+contains the masks, segmented views, green/red RANSAC match overlays,
+`inlier_location_grid.png`, `per_frame.csv`, and `summary.json`. A match
+concentration on one nearly planar clothing region can make the estimated
+rotation unstable even when many matches pass the epipolar inlier test.
+
+To exclude the printed upper-chest band before SIFT matching, run:
+
+```bash
+./.venv/bin/python scripts/inspect_segmented_sift_stereo.py --exclude-chest-text
+```
+
+This writes `outputs/binned_pose/analysis/body_sift_10_frames_no_chest_text/`
+with chest exclusion masks, revised match overlays, and a comparison with the
+original body-only rotation. The excluded polygon follows the detected
+shoulders and hips in each view. `leave_one_frame_out.csv` refits after dropping
+each sampled frame to show whether the 10-frame rotation depends on one frame.
+The run also compares cross-projection pixel errors for person-only SIFT,
+whole-scene SIFT, and a 3D-skeleton RANSAC fit on the same 10 frames. It saves
+`projection_pixel_error_10_frames.png`, `projection_errors_per_frame.csv`, and
+the numeric `projection_comparison` section of `summary.json`. The two reported
+protocols use each method's usual translation or the same median-translation
+fitting rule for all three rotations. Both score identical body joints in both
+cameras; these in-sample pixel errors use MediaPipe 2D detections as reference.
 
 In each diagnostics figure, panels A–G mean: (A) visible 2D body movement,
 (B) angular difference between each bin rotation and the global 2D SIFT
@@ -534,3 +590,301 @@ have one physical R; differences in fitted R are estimator variability.
 The plot also shows 2D image-joint motion, MediaPipe/PnP-inferred hip-depth
 change, and the 3D RANSAC inlier fraction. The depth proxy itself may be
 noisy, and neither motion series is ground-truth movement in depth.
+
+## Fuse the two 3D skeletons and visualize motion
+
+Use the synchronized MediaPipe cache and saved camera 1→2 transforms. The
+fusion program converts camera 2 XYZ into camera 1 coordinates with the inverse
+rigid transform, then averages each corresponding joint with its own camera's
+MediaPipe visibility score. Visibility below `--min-visibility` (default 0.5)
+removes that observation. A joint seen by only one camera keeps that position;
+a joint seen by neither is `NaN`. The default uses the 22 body joints (11–32).
+
+```bash
+./.venv/bin/python scripts/fuse_skeletons.py --mode global_3d
+./.venv/bin/python scripts/fuse_skeletons.py --mode frame_3d
+./.venv/bin/python scripts/fuse_skeletons.py --mode bin_3d
+./.venv/bin/python scripts/fuse_skeletons.py --mode filtered_global_3d
+./.venv/bin/python scripts/fuse_skeletons.py --mode sift
+./.venv/bin/python scripts/fuse_skeletons.py --mode bin_2d_sift --bin-seconds 5
+./.venv/bin/python scripts/visualize_fused_trajectory.py \
+  --input outputs/fused_skeletons/continuous_global_3d.npz
+```
+
+`global_3d`, `frame_3d`, `bin_3d`, and `filtered_global_3d` use the saved
+MediaPipe 3D fits from `four_pose_comparison`. `sift` uses its saved 2D SIFT
+rotation and 3D-derived metric translation. `bin_2d_sift` uses each bin's 2D
+SIFT rotation and translation direction; because 2D stereo cannot determine
+metric scale, this program estimates each bin's translation length from the
+paired MediaPipe 3D joints. Thus both 2D options are hybrid 2D/3D alignments.
+Use `--pose-mode reset_2s` or `--pose-mode image` for the other extraction
+caches. `--pose-mode reset_5s` supports saved 5 s global/bin 3D and bin 2D
+fits. Override input paths with `--pose` and `--transforms` when needed.
+
+Each fusion writes an `.npz` plus a JSON summary under
+`outputs/fused_skeletons/`. The `.npz` includes `fused_xyz` in metres,
+camera 1 XYZ, aligned camera 2 XYZ, both visibility weights, observation
+counts, paired-joint disagreement, per-frame transforms, frames, and time.
+The paired disagreement summarizes alignment consistency, not pose accuracy.
+
+The visualization program stacks each frame's fused body XYZ into a
+`(frames, 66)` matrix. It linearly interpolates missing coordinates over time,
+using the nearest observation at the beginning or end; coordinates missing in
+every frame cause an error. It fits PCA, t-SNE, and UMAP separately, saves
+2D and 3D trajectory PNGs for each, and saves the matrix, observed-coordinate
+mask, and embedding coordinates in `embeddings.npz` under
+`outputs/trajectory_embeddings/<fusion-name>/`. Blue marks the first frame;
+the path changes through cyan, green, yellow, and orange to red at the end.
+PCA axis labels give explained variance. t-SNE and UMAP axes have no physical
+units, and their independently fitted 2D and 3D coordinates are not directly
+comparable. Choose a subset with `--methods pca tsne` if desired.
+
+When `assets/recordings/recording01/camera1.mov` is available, the visualization also
+saves `*_with_frames.png` versions. Numbered trajectory points match a panel
+of exact raw-video frames, each labeled with its original frame number and
+time. The program chooses endpoints, embedding-axis extremes, prominent
+turns, and time-spaced frames, with up to eight thumbnails per plot. Extracted
+images are saved under `keyframes/`; `summary.json` records the selected
+indices for every plot. Use `--video assets/recordings/recording01/camera2.mov` for the
+other camera, `--thumbnail-count 6` to reduce clutter, or `--no-thumbnails`
+when no video is available.
+
+To play the projected trajectory beside both synchronized source videos, run:
+
+```bash
+./.venv/bin/python scripts/render_trajectory_video.py
+```
+
+This writes six H.264 MP4s under
+`outputs/trajectory_embeddings/continuous_global_3d/mp4/`, one each for
+PCA, t-SNE, and UMAP in 2D and 3D. Every output frame shows the trajectory
+up to that moment with a moving point, followed by camera 1 and camera 2.
+The 3D views use a fixed perspective. All three panels refer to the same
+original frame index; output is 1920 × 540 at the source frame rate. The
+videos have no audio. The script requires `ffmpeg` on the system path. Use
+`--methods pca_2d` for one embedding, `--camera1` and `--camera2` for another
+recording, or `--max-frames 120` for a short preview.
+
+To compare the fused, camera-1, and aligned camera-2 skeleton trajectories
+at once, run:
+
+```bash
+./.venv/bin/python scripts/render_three_skeleton_trajectories.py
+```
+
+This fits each PCA, t-SNE, or UMAP embedding jointly on all three sets of
+body-joint XYZ vectors, placing their three moving points in one shared
+space. Camera 2's skeleton is first transformed into camera 1 coordinates.
+Joints below the fusion's visibility threshold are omitted and temporal
+gaps are interpolated separately for each source. Fused, camera 1, and
+camera 2 use purple, blue, and orange shade gradations over time; `F`, `1`,
+and `2` callouts keep nearly overlapping points visible. The same two raw
+video panels appear on the right. Six MP4s, `joint_embeddings.npz`, and a
+JSON summary are saved under
+`outputs/trajectory_embeddings/continuous_global_3d/three_skeleton_mp4/`.
+Use `--methods pca_3d` for a single video or `--max-frames 120` for a preview.
+
+## Recording02: three cameras and five samples
+
+Run the complete workflow from the repository root:
+
+```bash
+./.venv/bin/python scripts/process_recording02.py
+```
+
+Camera 1 is A001, camera 2 is A002, and camera 3 is the `Chanyunocamera001`
+view in the checkerboard and R/T recordings, corresponding to A003 in the
+sample recordings. The program calibrates each native 3840 × 2160 camera K and
+distortion, extracts the 33 MediaPipe body landmarks using the bundled
+`pose_landmarker_full.task` TFLite models on CPU, and places each camera's
+3D joints in metres. Sample J fits only the per-frame camera translation,
+with MediaPipe's 3D axes held fixed. The other samples retain their existing
+per-frame R+t PnP placement until they are regenerated. The dedicated R/T
+recording has a separate translation-only fit for J's global camera-to-camera
+transforms; the original R/T fit remains for the other samples. The CPU route
+is used because some macOS sessions
+cannot initialize MediaPipe's OpenGL preprocessing service. Unreadable source
+frames retain their frame number and have missing landmarks.
+
+The R/T recording supplies fixed global camera 1→2 and camera 1→3 transforms.
+`global_3d` is the default output for visualization. The other modes are
+`filtered_global_3d`, `bin_3d`, `frame_3d`, `global_2d`, `bin_2d`, and
+`frame_2d`, plus `global_2d_sift`. The first three 2D modes fit an essential
+matrix from synchronized 2D body joints; the SIFT mode uses image features.
+All 2D modes obtain translation length from paired 3D joints; 2D alone has no
+metric scale. Bin and frame transforms are fit anew from each sample's poses
+and describe pose-dependent alignment variability. For a fixed rig, the
+global R/T fitted on the dedicated R/T recording is the physically meaningful
+default for applying to other samples.
+Check `transforms/rt.json` before interpreting a 2D fit: this recording has
+limited SIFT overlap between cameras 1 and 2, and its SIFT pose has much
+larger 3D disagreement than the 3D fit. The SIFT fused output is retained as
+a diagnostic comparison.
+
+Each sample saves visibility-weighted fused XYZ for **all eight modes** under
+`outputs/recording02/samples/<sequence>/<mode>/fused.npz`. Each rendered
+mode saves PCA, t-SNE, and UMAP 2D/3D PNG maps with selected raw camera 1
+frames under `outputs/recording02/plots/maps/<sequence>/`. It saves
+six MP4s under `outputs/recording02/plots/videos/<sequence>/`:
+each shows the moving fused, camera 1, camera 2, and camera 3 points in a
+jointly fitted embedding, followed by the three synchronized raw videos.
+New visual filenames begin with dimension, fitting scope, then conditions,
+such as `3d_global_pca_2d_four_skeletons.mp4`. The existing K, M, Y, and
+J-Dance visual files have not been regenerated.
+Each point uses its own single-hue light-to-dark time gradation. The MP4s use
+every second original frame by default (about 12 fps); `--stride 1` keeps
+every frame. Change the visualization fusion mode with `--mode bin_3d`, for
+example, or process selected sequences with `--sequences J M`.
+Use `./.venv/bin/python scripts/process_recording02.py --all-modes` to render
+all eight mode-specific visual sets; completed sets are skipped on reruns.
+The static maps fit the fused series alone; the MP4s fit all four series
+together, so their plotted coordinates are intentionally different. The
+visuals are grouped by output format, so run
+`scripts/process_recording02.py --mode frame_3d` to render a specific mode.
+The associated `embeddings.npz`, `shared_embeddings.npz`, and JSON summaries
+remain under the sample's `maps/` and `trajectory/` data folders.
+
+Calibration outputs are in `outputs/recording02/calibration/`, pose caches in
+`outputs/recording02/poses/`, and the original R/T estimates in
+`outputs/recording02/transforms/`. J's translation-only R/T is in
+`outputs/recording02/placement_comparison/translation_only/transforms/rt.npz`.
+The original J pose and global 3D fusion are archived under
+`outputs/recording02/placement_comparison/rotation_translation/` for the
+placement comparison. Each stage has JSON metadata, including
+calibration reprojection RMS, extraction counts, transform residuals, and
+fusion observation counts. The static maps and MP4s are descriptive views of
+estimated skeletons; t-SNE and UMAP axes have no physical units.
+
+To inspect 2D SIFT feature correspondences in the R/T recording, run
+`./.venv/bin/python scripts/plot_recording02_feature_matches.py`. It saves
+green RANSAC inliers and red rejected matches for camera pairs 1–2, 1–3,
+and 2–3, with a combined `overview.png`, under
+`outputs/recording02/plots/feature_matches/`. Counts are recorded in
+`outputs/recording02/rt_feature_match_counts.csv`; coordinates and inlier
+masks are in `outputs/recording02/transforms/rt_sift_correspondences.npz`.
+
+Run `./.venv/bin/python scripts/plot_recording02_quality.py` for per-sample
+quality plots. Each mode gets one four-panel framewise pixel-error figure at
+`outputs/recording02/plots/quality/<sequence>/<dimension>_<scope>_<conditions>_cross_camera_pixel_error.png`.
+For example, `3d_global_filtered_cross_camera_pixel_error.png` and
+`2d_global_sift_cross_camera_pixel_error.png`.
+The first three stacked panels show both directions for each camera pair; the
+fourth overlays three differently colored equal means: cameras 2+3 projected
+into 1, cameras 1+3 into 2, and cameras 1+2 into 3.
+Errors are the median Euclidean distance
+over visible body joints between a transformed 3D pose's projection and the
+target camera's MediaPipe 2D detections; the log vertical axis shows plain
+pixel values in native
+3840 × 2160 pixels. The corresponding per-frame values and valid-joint counts
+are saved beside `fused.npz` as `cross_camera_pixel_error.csv`. These are
+cross-view consistency measures against estimated 2D poses, not ground-truth
+tracking errors.
+
+The visibility contribution for each camera is plotted once per sequence at
+`outputs/recording02/plots/quality/<sequence>/3d_global_all_modes_fusion_weights.png`, with the fraction
+of accepted body joints below it. The data are in
+`outputs/recording02/samples/<sequence>/fusion_weights.csv`. These weights
+are identical across alignment modes because they come from the same
+per-camera visibility and valid 3D observations.
+
+Run `./.venv/bin/python scripts/reorganize_recording02_plots.py` to migrate
+older visual files into the format folders. Numerical pose, transform,
+fusion, and embedding files stay in their sample data folders.
+
+For a 3D-to-2D cross-camera video of sample J, run
+`./.venv/bin/python scripts/render_recording02_cross_camera_overlay.py J`.
+It saves
+`outputs/recording02/plots/videos/J/3d_global_cross_camera_3d_to_2d_overlay.mp4`.
+Each of the three camera panels shows the target camera's detected 2D pose in
+white and the other cameras' 3D poses projected into it in source-specific
+cyan, amber, and magenta. A first-frame preview is under
+`outputs/recording02/plots/quality/J/3d_global_cross_camera_overlay_preview.png`.
+The video uses every third source frame to keep the full J clip short.
+
+For each camera's own 3D-to-2D fit overlay, run
+`./.venv/bin/python scripts/render_recording02_own_camera_projection.py J`.
+It renders two separate MP4s under `outputs/recording02/plots/videos/J/`:
+`3d_frame_ransac_own_camera_projection.mp4` and
+`3d_frame_least_squares_own_camera_projection.mp4`. Each has camera 1, 2,
+and 3 panels with white observed MediaPipe 2D joints and each camera's own
+3D pose projected in color. Both fits hold the MediaPipe-to-camera rotation
+fixed to identity: RANSAC estimates translation from minimal 3D/2D subsets
+and refines on inliers; the least-squares video uses J's active robust
+translation-only fit. First-frame PNGs are under `plots/quality/J/`, and
+per-frame errors and the RANSAC pose cache are under
+`samples/J/own_camera_projection/`.
+
+To inspect the transferred skeletons directly in camera 1's metric 3D space,
+run `./.venv/bin/python scripts/render_recording02_transferred_skeletons_3d.py J`.
+It draws camera 1, camera 2→1, camera 3→1, and their visibility-weighted fused
+pose together in oblique and side views with fixed axes. The display axes are
+camera X, camera depth Z, and height −Y so the person appears upright; no
+camera projection into image pixels is used. It saves a moving MP4 at
+`outputs/recording02/plots/videos/J/3d_global_transferred_skeletons_xyz.mp4`
+and first-frame and four-instant PNGs under `outputs/recording02/plots/quality/J/`.
+Use `--mode bin_3d` to inspect another alignment mode.
+
+To compare the RT-recording global camera R/T with one fitted directly from
+J's synchronized 3D poses, run
+`./.venv/bin/python scripts/compare_recording02_j_fitted_rt.py`. It fits one
+camera 1→2 and camera 1→3 rigid transform from J's visible 3D body joints
+using 0.15 m RANSAC and saves the fitted transforms, fused skeleton,
+cross-camera pixel errors, and a temporal holdout check under
+`outputs/recording02/samples/J/j_fitted_global_3d/`. The matching quality
+and comparison figures are under `outputs/recording02/plots/quality/J/`.
+The separate pixel overlay is
+`outputs/recording02/plots/videos/J/3d_global_j_fitted_cross_camera_3d_to_2d_overlay.mp4`;
+the 3D skeleton view is
+`outputs/recording02/plots/videos/J/3d_global_j_fitted_transferred_skeletons_xyz.mp4`.
+These J-fitted results are evaluated on J and are diagnostic rather than an
+independent estimate of physical camera movement. The checkerboard K and
+distortion remain the same for 3D placement and pixel projection.
+
+To view the two global R/T results at the same time, run
+`./.venv/bin/python scripts/render_recording02_rt_side_by_side.py`.
+Each comparison has the separate RT-recording fit on the left and the J-fitted
+fit on the right, with matching frame indices. The cross-camera pixel overlay
+is `outputs/recording02/plots/videos/J/3d_global_rt_recording_vs_j_fitted_cross_camera_pixel_overlay_side_by_side.mp4`;
+the camera 1 XYZ skeleton render is
+`outputs/recording02/plots/videos/J/3d_global_rt_recording_vs_j_fitted_transferred_skeletons_xyz_side_by_side.mp4`.
+The XYZ comparison uses one oblique view per fit and shows camera 1, camera
+2→1, and camera 3→1 without the fused skeleton. The pixel overlay shows the
+observed 2D joints and the other cameras' 3D projections; it does not draw a
+fused skeleton.
+First-frame previews are under `outputs/recording02/plots/quality/J/`.
+
+For K, M, Y, and J-Dance, run
+`./.venv/bin/python scripts/render_recording02_all_subject_rt_comparisons.py`.
+It uses the saved translation-only MediaPipe-to-camera placements for each
+subject. One global camera R/T comes from the separate RT recording; the
+other is fitted from all valid 3D body-joint pairs in that subject's video
+using RANSAC and a least-squares inlier refit. It saves cross-camera pixel
+overlay and single-view camera XYZ comparisons under
+`outputs/recording02/plots/videos/<subject>/`, with the RT-recording fit on
+the left and the subject-fitted result on the right. The XYZ videos show only
+the three camera-based skeletons. Per-subject fitting and video metadata are
+under `outputs/recording02/samples/<subject>/subject_fitted_global_3d/`.
+
+For a framewise scale check of J's camera-based 3D skeletons, run
+`./.venv/bin/python scripts/plot_recording02_skeleton_scale.py J`.
+It measures 12 major 3D body-bone lengths per camera and plots pairwise median
+length ratios using only bones visible in both cameras. The PNG is
+`outputs/recording02/plots/quality/J/3d_global_camera_skeleton_scale_over_frames.png`;
+per-frame values and a summary are beside J's `global_3d/fused.npz` as
+`camera_skeleton_scale_over_frames.csv` and `.json`. Rigid camera-to-camera
+R/T transforms preserve bone lengths, so this scale diagnostic is the same
+for all J alignment modes.
+
+To compare the archived per-frame PnP rotation-and-translation placement with
+translation-only placement, run
+`./.venv/bin/python scripts/compare_recording02_translation_only.py`.
+It reuses the saved MediaPipe landmarks, fixes the world-to-camera rotation to
+identity, optimizes only the per-frame translation, and refits the global
+inter-camera R/T on the R/T recording. The other sample outputs remain untouched.
+The alternative arrays and per-sample error CSVs are under
+`outputs/recording02/placement_comparison/translation_only/`; summary metrics
+are in `outputs/recording02/placement_comparison/summary.json` and
+`summary.csv`. The summary figure is
+`outputs/recording02/plots/quality/pose_placement_translation_only_comparison.png`.
+The "second difference" metric compares high-frequency motion and also
+contains real movement; it is not a pure measurement-noise estimate.

@@ -64,14 +64,16 @@ def extract_mode(video: Path, *, mode: str, frame_count: int, fps: float,
 
 
 def cache_to_arrays(cache: dict, matrix: np.ndarray, distortion: np.ndarray,
-                    visibility_threshold: float) -> dict:
+                    visibility_threshold: float,
+                    placement: str = "rotation_translation") -> dict:
     count = len(cache["frame_indices"])
     pixels = np.full((count, JOINTS, 2), np.nan)
     world = np.full((count, JOINTS, 3), np.nan)
     camera_xyz = np.full((count, JOINTS, 3), np.nan)
     visibility = np.full((count, JOINTS), np.nan)
     coords, pnp_error_by_frame = mp_cache_to_camera_coords(
-        cache, matrix, distortion, visibility_threshold, exclude_face=True)
+        cache, matrix, distortion, visibility_threshold, exclude_face=True,
+        placement=placement)
     pnp_error = np.full(count, np.nan)
     for frame in cache["frame_indices"]:
         landmarks = cache["landmarks_2d"].get(frame)
@@ -85,8 +87,9 @@ def cache_to_arrays(cache: dict, matrix: np.ndarray, distortion: np.ndarray,
         if coords[frame] is not None:
             camera_xyz[frame] = coords[frame]
         pnp_error[frame] = pnp_error_by_frame[frame]
+    error_key = "placement_error_px" if placement == "translation_only" else "pnp_error_px"
     return {"uv": pixels, "world_xyz": world, "camera_xyz": camera_xyz,
-            "visibility": visibility, "pnp_error_px": pnp_error}
+            "visibility": visibility, error_key: pnp_error}
 
 
 def main() -> None:

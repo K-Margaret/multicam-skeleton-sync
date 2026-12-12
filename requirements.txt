@@ -1,6 +1,9 @@
-numpy
+numpy>=1.26,<2
+scikit-learn>=1.5
+umap-learn>=0.5,<0.6
 opencv-python
 matplotlib
 mediapipe
+ai-edge-litert>=2.4,<3
 torch
 torchvision
