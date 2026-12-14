@@ -4,6 +4,40 @@ Run commands from the repository root. See the [project overview](../../README.m
 
 ## Independent pose diagnostics
 
+### Transfer reference R/T after matching body scale
+
+To test whether a difference between the reference person's inferred 3D body
+size and J's body size explains the transferred R/T error, run:
+
+```bash
+./.venv/bin/python -m src.analysis.compare_scale_normalized_rt J --render
+```
+
+The command uses the translation-only reference pose cache when J's baseline
+R/T uses that placement convention. It measures the median visible major-bone
+length for each camera across each recording, then scales every camera's 3D
+skeleton to J camera 1's median length. One constant scale per camera is
+applied about the visible-body centroid in every frame, preserving the
+estimated camera-space body location. It fits new global camera 1→2 and
+1→3 R/T from the normalized reference poses and transfers them to the
+normalized J poses. The original J results remain unchanged.
+
+Results are under `outputs/recording02/samples/J/scale_normalized_rt/`:
+`transforms.npz`, `normalized_reference_pose.npz`, `normalized_pose.npz`,
+`fused.npz`, per-frame pixel errors,
+and `comparison.json` with the scale factors, baseline versus normalized
+cross-camera pixel errors, 3D joint gaps, and own-camera projection errors.
+Comparison PNGs are under `outputs/recording02/plots/quality/J/`; `--render`
+also writes pixel-overlay and camera-1 XYZ MP4s under
+`outputs/recording02/plots/videos/J/`. The matching side-by-side videos are
+`3d_global_rt_recording_vs_scale_normalized_rt_cross_camera_pixel_overlay_side_by_side.mp4`
+and `3d_global_rt_recording_vs_scale_normalized_rt_cameras_only_oblique_xyz_side_by_side.mp4`
+in that video folder. On J, this normalization gives mixed pixel-error changes
+and increases the median camera 1–2 and camera 1–3 3D joint gaps, so it does
+not explain the large transfer mismatch by itself. This is a scale-sensitivity check:
+resizing an inferred skeleton changes its 2D projection, and a lower
+cross-camera error alone does not establish a physical camera transform.
+
 To compare the eight saved independent-3D variants on the same body-joint
 errors, run `python -m src.analysis.plot_unified_alignment_errors`. It creates
 `outputs/unified_alignment_error_over_time.png` and
