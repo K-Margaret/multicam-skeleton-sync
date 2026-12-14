@@ -30,7 +30,7 @@ def median_body_bone_m(pose: dict, camera: str, visibility: float = .5) -> float
     return float(np.median(finite))
 
 
-def normalize_pose(pose: dict, target_bone_m: float,
+def normalize_pose(pose: dict, target_bone_m: float | dict[str, float],
                    visibility: float = .5) -> tuple[dict, dict]:
     """Scale each camera's body around its per-frame centroid, keeping its location.
 
@@ -38,13 +38,15 @@ def normalize_pose(pose: dict, target_bone_m: float,
     the visible-body centroid preserves camera-space position and depth; it
     changes the skeleton's size and thus is not a rigid camera transform.
     """
-    if not np.isfinite(target_bone_m) or target_bone_m <= 0:
-        raise ValueError("Target body size must be positive and finite")
     normalized = dict(pose)
     details = {}
     for camera in CAMERAS:
+        target = (target_bone_m[camera] if isinstance(target_bone_m, dict)
+                  else target_bone_m)
+        if not np.isfinite(target) or target <= 0:
+            raise ValueError(f"Target body size for {camera} must be positive and finite")
         size = median_body_bone_m(pose, camera, visibility)
-        factor = target_bone_m / size
+        factor = target / size
         xyz = np.asarray(pose[f"{camera}_camera_xyz"], dtype=float)
         vis = np.asarray(pose[f"{camera}_visibility"], dtype=float)
         valid = (np.isfinite(xyz).all(axis=2) & (xyz[:, :, 2] > 0)
@@ -56,11 +58,12 @@ def normalize_pose(pose: dict, target_bone_m: float,
                             where=counts[:, None] > 0)
         scaled = xyz.copy()
         usable = counts > 0
-        scaled[usable] = centers[usable, None, :] + factor * (
-            xyz[usable] - centers[usable, None, :])
+        if factor != 1.:
+            scaled[usable] = centers[usable, None, :] + factor * (
+                xyz[usable] - centers[usable, None, :])
         normalized[f"{camera}_camera_xyz"] = scaled
         details[camera] = {"original_median_bone_m": size,
-                           "target_median_bone_m": target_bone_m,
+                           "target_median_bone_m": float(target),
                            "scale_factor": float(factor),
-                           "scaled_frames": int(usable.sum())}
+                           "scaled_frames": int(usable.sum()) if factor != 1. else 0}
     return normalized, details

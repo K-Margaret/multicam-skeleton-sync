@@ -15,14 +15,16 @@ size and J's body size explains the transferred R/T error, run:
 
 The command uses the translation-only reference pose cache when J's baseline
 R/T uses that placement convention. It measures the median visible major-bone
-length for each camera across each recording, then scales every camera's 3D
-skeleton to J camera 1's median length. One constant scale per camera is
-applied about the visible-body centroid in every frame, preserving the
-estimated camera-space body location. It fits new global camera 1→2 and
-1→3 R/T from the normalized reference poses and transfers them to the
-normalized J poses. The original J results remain unchanged.
+length for each camera across each recording. By default, it scales reference
+camera 1 to J camera 1's size, reference camera 2 to J camera 2's size, and
+reference camera 3 to J camera 3's size. This preserves J's measured
+cross-camera size ratios. One constant factor per reference camera is applied
+about the visible-body centroid in each frame, preserving its camera-space
+location. It fits new global camera 1→2 and 1→3 R/T from those size-matched
+reference poses and transfers them to J's original camera-space poses.
+J's own scale factors are 1.0, so its original results remain unchanged.
 
-Results are under `outputs/recording02/samples/J/scale_normalized_rt/`:
+Results are under `outputs/recording02/samples/J/camera_matched_rt/`:
 `transforms.npz`, `normalized_reference_pose.npz`, `normalized_pose.npz`,
 `fused.npz`, per-frame pixel errors,
 and `comparison.json` with the scale factors, baseline versus normalized
@@ -30,13 +32,16 @@ cross-camera pixel errors, 3D joint gaps, and own-camera projection errors.
 Comparison PNGs are under `outputs/recording02/plots/quality/J/`; `--render`
 also writes pixel-overlay and camera-1 XYZ MP4s under
 `outputs/recording02/plots/videos/J/`. The matching side-by-side videos are
-`3d_global_rt_recording_vs_scale_normalized_rt_cross_camera_pixel_overlay_side_by_side.mp4`
-and `3d_global_rt_recording_vs_scale_normalized_rt_cameras_only_oblique_xyz_side_by_side.mp4`
-in that video folder. On J, this normalization gives mixed pixel-error changes
-and increases the median camera 1–2 and camera 1–3 3D joint gaps, so it does
-not explain the large transfer mismatch by itself. This is a scale-sensitivity check:
-resizing an inferred skeleton changes its 2D projection, and a lower
-cross-camera error alone does not establish a physical camera transform.
+`3d_global_rt_recording_vs_camera_matched_rt_cross_camera_pixel_overlay_side_by_side.mp4`
+and `3d_global_rt_recording_vs_camera_matched_rt_cameras_only_oblique_xyz_side_by_side.mp4`
+in that video folder. On J, camera-matched fitting gives mixed pixel-error
+changes and increases the median camera 1–2 and camera 1–3 3D joint gaps, so
+the measured scale difference does not explain the large transfer mismatch.
+For the earlier experiment that instead sets all six skeletons to J camera
+1's size, pass `--scale-target common_j_camera1`; its separate results are
+under `samples/J/scale_normalized_rt/`. Both methods test sensitivity to
+inferred body scale, and a lower cross-camera error alone does not establish
+a physical camera transform.
 
 To compare the eight saved independent-3D variants on the same body-joint
 errors, run `python -m src.analysis.plot_unified_alignment_errors`. It creates

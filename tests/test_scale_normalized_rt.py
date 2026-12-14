@@ -8,6 +8,25 @@ from src.registration.scale_normalized_rt import CAMERAS, median_body_bone_m, no
 
 
 class ScaleNormalizedRTTests(unittest.TestCase):
+    def test_reference_cameras_match_their_corresponding_subject_sizes(self):
+        rng = np.random.default_rng(7)
+        body = rng.normal(0, .2, (12, 33, 3))
+        body[:, :, 2] += 4.
+        reference, subject = {}, {}
+        for camera, ref_factor, j_factor in zip(
+                CAMERAS, (1., 1.8, .7), (1.2, .9, 1.4)):
+            reference[f"{camera}_camera_xyz"] = body * ref_factor
+            subject[f"{camera}_camera_xyz"] = body * j_factor
+            reference[f"{camera}_visibility"] = np.ones((12, 33))
+            subject[f"{camera}_visibility"] = np.ones((12, 33))
+        targets = {camera: median_body_bone_m(subject, camera) for camera in CAMERAS}
+        matched, details = normalize_pose(reference, targets)
+        for camera in CAMERAS:
+            self.assertAlmostEqual(median_body_bone_m(matched, camera), targets[camera])
+            self.assertAlmostEqual(details[camera]["target_median_bone_m"],
+                                   targets[camera])
+        self.assertNotAlmostEqual(targets["camera1"], targets["camera2"])
+
     def test_equalizes_size_and_preserves_per_frame_body_centers(self):
         rng = np.random.default_rng(42)
         body = rng.normal(0, .2, (12, 33, 3))
