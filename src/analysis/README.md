@@ -1,6 +1,9 @@
 # Alignment analysis
 
 Run commands from the repository root. See the [project overview](../../README.md).
+The current J video folder keeps combined comparisons; commands below can
+regenerate standalone MP4s that were removed during output curation. See the
+[visualization guide](../visualization/README.md) for retained video paths.
 
 ## Independent pose diagnostics
 
@@ -314,3 +317,35 @@ have one physical R; differences in fitted R are estimator variability.
 The plot also shows 2D image-joint motion, MediaPipe/PnP-inferred hip-depth
 change, and the 3D RANSAC inlier fraction. The depth proxy itself may be
 noisy, and neither motion series is ground-truth movement in depth.
+## Pixel registered K-to-J diagnostic
+
+Run `./.venv/bin/python -B -m src.analysis.pixel_registered_reference` to test
+whether the subject's different image position explains poor transfer of a
+camera transform fitted in the K reference recording to J. For each camera,
+the program shifts all K 2D joints by the difference between the K and J
+median hip positions. It holds the original intrinsic matrix fixed, refits a
+translation from each K MediaPipe 3D pose to its shifted 2D joints, and then
+fits global camera-pair R/T from the resulting K camera-space skeletons. The
+new transform is applied to the unchanged J skeletons. `summary.json` in
+`outputs/recording02/samples/J/pixel_registered_reference/` compares median
+3D joint gaps and directional cross-camera pixel errors against the original
+K transform. A second fit holds K's original camera rotations fixed and
+updates translation alone, separating the translation hypothesis from changes
+in rotation.
+
+This is a framing sensitivity experiment. Shifting image positions while
+keeping K fixed changes the inferred camera rays. It does not recalibrate the
+physical cameras. K and J frames are paired by relative recording progress
+only for visual comparison; their actions are not synchronized.
+
+## Procrustes versus 2D stereo transfer
+
+Run `./.venv/bin/python -B -m src.analysis.compare_procrustes_stereo_transfer`
+to compare global 3D Procrustes fitted on each subject, 2D calibrated stereo
+fitted on each subject, and 2D stereo fitted in the separate RT-computation
+recording. The 2D stereo method uses paired MediaPipe image joints for its
+essential-matrix rotation and 3D pose pairs for translation magnitude. For
+each subject, pixel errors use the same joints valid under all three methods.
+The report saves `procrustes_vs_2d_stereo.json` and `.csv` under
+`outputs/recording02/method_comparison/`. Own-video results are in-sample, so
+the scores measure pose alignment rather than independent camera accuracy.

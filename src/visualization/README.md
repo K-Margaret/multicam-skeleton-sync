@@ -2,6 +2,153 @@
 
 Run commands from the repository root. See the [project overview](../../README.md).
 
+## Curated J videos
+
+`outputs/recording02/plots/videos/J/` contains one `*_four_skeletons.mp4`
+trajectory for each fitting method and embedding, plus these combined videos:
+
+- `3d_global_j_fitted_rt_scaled_rt_own_t_j_own_t_rt_pixel_overlay_vertical.mp4`:
+  five cross-camera pixel overlays, ordered J-fitted R/T, fitting-video R/T,
+  size-matched fitting-video R/T, J-composed own-view T, and fitting-video-
+  composed own-view T.
+- `3d_global_rt_reference_vs_j_fitted_vs_camera_matched_xyz_vertical.mp4`:
+  three 3D skeleton views for fitting-video R/T, J-fitted R/T, and size-matched
+  fitting-video R/T.
+- `3d_global_own_t_baseline_vs_reference_vs_subject_xyz_vertical.mp4`:
+  three 3D views for joint-fitted R/T, fitting-video-composed T, and
+  J-composed T. Its rows share one 3D axis scale.
+- `3d_frame_own_camera_least_squares_vs_ransac_vertical.mp4`:
+  own-camera projection by least squares and RANSAC.
+- `3d_original_world_rt_vs_j_sequences.mp4`:
+  original hip-centered 3D pose sequences from both recordings.
+- `3d_camera_xyz_k_rt_vs_j_sequences.mp4`:
+  K fitting-video and J pose sequences after each recording's own translation
+  into each camera's 3D coordinates. Both use solid lines and distinct colors.
+
+Standalone renderings and older comparison stacks were removed after the
+combined videos were checked. The exact retained and removed filenames are in
+`outputs/recording02/samples/J/video_curation_summary.json`. Running an
+individual renderer again will recreate its standalone source MP4.
+
+`src.visualization.stack_rt_three_way` combines synchronized MP4s in
+top-to-bottom order. It checks matching frame counts, frame rates, and input
+dimensions, adds a label to each row, and writes a first-frame preview and
+JSON metadata. Pass `--width` to resize all rows consistently, `--more` to
+append rows, and `--labels` to name the methods. See the
+[camera registration guide](../registration/README.md) for the composed-T
+formula and run command.
+
+## Original MediaPipe world skeletons
+
+To compare the untouched 3D pose estimates from the R/T fitting recording
+and J, run:
+
+```bash
+./.venv/bin/python -m src.visualization.plot_raw_world_skeletons
+```
+
+The figure is `outputs/recording02/plots/skeletons/J/3d_original_world_rt_vs_j_overlay.png`.
+It overlays the two recordings in each camera panel using the original
+hip-centered `world_xyz` coordinates. Faint points include all visible joints
+across all frames. The bold J skeleton is a representative original frame;
+the bold reference skeleton is the closest original pose to that J frame.
+All three panels share the same axes, and no scale or camera transform is
+applied. The selected frame numbers and median major-bone lengths are in
+`outputs/recording02/samples/J/camera_matched_rt/raw_world_skeleton_comparison.json`.
+
+For moving raw skeletons from both complete recordings, run:
+
+```bash
+./.venv/bin/python -m src.visualization.render_raw_world_skeletons
+```
+
+The video is `outputs/recording02/plots/videos/J/3d_original_world_rt_vs_j_sequences.mp4`.
+It shows each camera's fitting-video skeleton in a light dashed line and J in a
+dark solid line, using the original `world_xyz` and shared 3D axes. Both
+recordings advance by their own relative progress because their lengths differ;
+the footer shows each source frame and time. The video contains all 888 fitting
+frames and maps them to J's 605 frames, repeating some J frames. Use `--stride`
+to sample fewer fitting frames if needed. No pose scaling or camera transform is
+applied. The companion preview and JSON metadata are saved alongside the
+other J skeleton outputs.
+
+To compare the translated 3D skeletons in camera coordinates, run:
+
+```bash
+./.venv/bin/python -m src.visualization.render_raw_world_skeletons --space camera
+```
+
+The video is `outputs/recording02/plots/videos/J/3d_camera_xyz_k_rt_vs_j_sequences.mp4`.
+Within each camera panel, it overlays K in orange and J in blue using the
+stored translation-only `camera_xyz = world_xyz + T` coordinates. Both
+skeletons use solid lines. The three panels share fixed axis limits computed
+from both complete recordings, so neither sequence is clipped and their scale
+is consistent throughout. Each panel still represents its own camera
+coordinate frame. The recordings advance by relative progress; their frame
+times are independent. The preview and JSON metadata are saved under the J
+skeleton plot and sample directories.
+
+For an interactive camera-1-anchored 3D view, start the local viewer:
+
+```bash
+./.venv/bin/python -m src.visualization.camera_space_viewer
+```
+
+Open `http://127.0.0.1:8765/` (or the chosen `--port`). One canvas shows
+all three camera skeletons transformed into camera 1 coordinates. Drag to
+orbit, scroll to zoom, and use the timeline or Play button to inspect the
+complete K and J sequences. Each source camera has a distinct shade within
+the K or J color family. The camera markers show inferred origins and their
+forward directions. The viewer reads the same translation-only pose caches
+as the MP4 and needs no JavaScript packages or internet connection.
+
+The R selector offers identity, the K video's global 2D essential-matrix
+stereo fit, and global 3D Procrustes fits from K or J. The t selector defaults
+to the saved K 3D t paired with its R, so one estimated camera layout is
+shared by both recordings. It also offers zero t, a per-recording t refit for
+the chosen R, or editable manual `t12` and `t13` vectors in metres. A saved
+t option is enabled only when its paired R is selected; switching R while a
+saved t is active selects the per-recording refit. The selected transforms
+obey `X_i = R_1i X_1 + t_1i`. Skeletons are moved to camera 1 with
+`X_1 = R_1i^T (X_i - t_1i)`, and camera origins appear at
+`C_i = -R_1i^T t_1i`. Identity R and zero t put all camera origins at the
+same point. The per-recording refit produces two inferred camera layouts in
+the same camera 1 axes; it is a diagnostic rather than one shared physical
+calibration. The small Δ label is the current frame's mean camera 2/3 to
+camera 1 median body-joint distance, separately for K and J. Mode changes,
+manual edits, orbit, and zoom update the canvas without reloading pose data.
+Limits cover shown skeletons and inferred camera origins throughout the
+recordings.
+For example, K's saved 3D pair T brings K's camera 2/3 poses to roughly
+0.13 m median joint distance, but leaves J at roughly 0.57/0.41 m; fitting
+T for J with the same K R reduces those to about 0.18/0.18 m. Thus one
+pose-derived T does not align both recordings equally well.
+The 2D mode uses calibrated camera intrinsics to estimate an essential-matrix
+rotation; the checkerboard calibration files do not themselves contain a
+cross-camera rotation.
+
+A saved `t` is tied to the `R` used when it was fitted because
+`t = X_i - R_1i X_1`. For the K 3D fit, camera 1→2 rotates about 116° and
+has a fitted `t` magnitude of 5.17 m. Applying that `t` with identity R gives
+about 5.10 m median K joint error; the paired R/t gives about 0.13 m. Use
+**Try translation only (R = I)** to refit a meaningful T-only comparison
+instead of reusing a translation fitted under another R. Its current K
+camera 1→2/3 medians are about 0.33/0.22 m, versus 0.13/0.13 m with the
+paired K 3D R/t. Selecting another R or t redraws the same loaded poses.
+
+Identity R with zero t is an **unregistered numeric overlay**. Each camera's
+`camera_xyz` is independently constructed as MediaPipe `world_xyz` plus its
+own fitted placement T. The K median hip centers in camera 1 and camera 2
+are about `(-0.04, 0.02, 3.08)` and `(-0.14, 0.06, 3.09)` m, respectively,
+so raw XYZ coordinates can appear close even though their camera origins are
+distinct. Without camera extrinsics, there is no measured separation to draw;
+identity R and zero t assume all three camera origins coincide. Applying
+camera 1→2 R without its paired t moves camera 2's K
+median hip about 5.21 m from camera 1's; applying the complete R/t brings
+those medians within about 0.04 m. The fitted pose transform describes these
+pose-derived coordinates, and its t is not an independently measured physical
+camera baseline.
+
 ## Stereo skeleton overlays
 
 `src/visualization/overlay_first_frame_stereo.py` handles the first frame of a paired
@@ -118,3 +265,19 @@ video panels appear on the right. Six MP4s, `joint_embeddings.npz`, and a
 JSON summary are saved under
 `outputs/trajectory_embeddings/continuous_global_3d/three_skeleton_mp4/`.
 Use `--methods pca_3d` for a single video or `--max-frames 120` for a preview.
+## K-to-J pixel registration comparison
+
+After running `src.analysis.pixel_registered_reference`, run
+`./.venv/bin/python -B -m src.visualization.render_pixel_registered_reference`.
+It renders the translated and padded K/J raw views, an orange K versus cyan J
+2D skeleton overlay, and a six-row J cross-camera projection comparison. The
+sixth row uses R/T refitted from K after shifting K's per-camera 2D joints to
+J's median hip position. Camera 1, 2, and 3 have consistent cyan, amber, and
+magenta colors in the cross-camera projection rows. Outputs are saved under
+`outputs/recording02/plots/videos/J/`; previews are under
+`outputs/recording02/plots/quality/J/`.
+
+The padding preserves all source pixels. The two recordings are paired by
+relative progress for the raw and 2D overlay videos, so matching frames need
+not show the same movement. Pixel registration is a diagnostic: K's intrinsic
+matrix remains fixed while its 2D joints move, changing the inferred rays.

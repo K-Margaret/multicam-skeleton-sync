@@ -124,7 +124,8 @@ def canvas_bgr(fig) -> np.ndarray:
 def render(input_path: Path, video: Path, preview: Path, montage: Path,
            stride: int, max_frames: int | None,
            sources: tuple[str, ...] = SOURCES,
-           views: tuple = VIEWS) -> dict:
+           views: tuple = VIEWS,
+           axis_limits: tuple[np.ndarray, np.ndarray] | None = None) -> dict:
     if not shutil.which("ffmpeg"):
         raise RuntimeError("ffmpeg is required")
     frames, times, xyz, valid = load_skeletons(input_path, sources)
@@ -132,7 +133,8 @@ def render(input_path: Path, video: Path, preview: Path, montage: Path,
     selected = np.arange(0, end, stride)
     if len(selected) < 2:
         raise ValueError("Need at least two selected frames")
-    low, high = limits(xyz, valid, sources)
+    low, high = (axis_limits if axis_limits is not None
+                 else limits(xyz, valid, sources))
     fig, artists, heading = make_figure(low, high, sources, views)
     update_artists(artists, heading, int(selected[0]), frames, times, xyz, valid)
     first = canvas_bgr(fig)

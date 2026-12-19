@@ -145,14 +145,18 @@ per-camera visibility and valid 3D observations.
 Run `./.venv/bin/python -m src.pipeline.reorganize_plots` to migrate
 older visual files into the format folders. Numerical pose, transform,
 fusion, and embedding files stay in their sample data folders.
+The current J video folder was curated to keep combined comparisons and one
+trajectory video per condition. The standalone paths below describe what
+their render commands regenerate; see the [visualization guide](../visualization/README.md)
+for the retained MP4s.
 
 For a 3D-to-2D cross-camera video of sample J, run
 `./.venv/bin/python -m src.visualization.render_cross_camera_overlay J`.
 It saves
 `outputs/recording02/plots/videos/J/3d_global_cross_camera_3d_to_2d_overlay.mp4`.
-Each of the three camera panels shows the target camera's detected 2D pose in
-white and the other cameras' 3D poses projected into it in source-specific
-cyan, amber, and magenta. A first-frame preview is under
+Each of the three camera panels colors both the observed 2D pose and the
+projected 3D poses by their source camera: camera 1 cyan, camera 2 amber,
+and camera 3 magenta. A first-frame preview is under
 `outputs/recording02/plots/quality/J/3d_global_cross_camera_overlay_preview.png`.
 The video uses every third source frame to keep the full J clip short.
 
@@ -195,19 +199,12 @@ These J-fitted results are evaluated on J and are diagnostic rather than an
 independent estimate of physical camera movement. The checkerboard K and
 distortion remain the same for 3D placement and pixel projection.
 
-To view the existing J global R/T comparisons, use the two MP4s below.
-Each has the separate RT-recording fit on the left and the J-fitted fit on
-the right, with matching frame indices. The cross-camera pixel overlay
-is `outputs/recording02/plots/videos/J/3d_global_rt_recording_vs_j_fitted_cross_camera_pixel_overlay_side_by_side.mp4`;
-the camera 1 XYZ skeleton render is
-`outputs/recording02/plots/videos/J/3d_global_rt_recording_vs_j_fitted_transferred_skeletons_xyz_side_by_side.mp4`.
-The XYZ comparison uses one oblique view per fit and shows camera 1, camera
-2→1, and camera 3→1 without the fused skeleton. The pixel overlay shows the
-observed 2D joints and the other cameras' 3D projections; it does not draw a
-fused skeleton.
-First-frame previews are under `outputs/recording02/plots/quality/J/`.
-To stack any two synchronized MP4s, run
-`./.venv/bin/python -m src.visualization.render_rt_side_by_side LEFT.mp4 RIGHT.mp4 OUT.mp4`.
+To view the retained J global R/T pixel comparison, open
+`outputs/recording02/plots/videos/J/3d_global_j_fitted_rt_scaled_rt_own_t_j_own_t_rt_pixel_overlay_vertical.mp4`.
+It stacks five camera-fitting methods with matching J frame indices. Two
+retained 3D comparison videos are listed in the
+[visualization guide](../visualization/README.md). Their camera 1 XYZ views
+show cameras 1, 2→1, and 3→1 without the fused skeleton.
 The command accepts `--preview`, `--scale`, and two label options.
 
 For K, M, Y, and J-Dance, run

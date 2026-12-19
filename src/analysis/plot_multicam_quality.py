@@ -95,6 +95,29 @@ def project_to_camera(aligned_xyz: np.ndarray, camera: str, transforms: dict,
     return projected, valid
 
 
+def project_direct_pair(source_xyz: np.ndarray, source: str, target: str,
+                        pair_transforms: dict, matrix: np.ndarray,
+                        distortion: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Project through a directly fitted pair transform, including its inverse."""
+    if source == target:
+        raise ValueError("Direct pair projection needs different cameras")
+    first, second = sorted((source, target))
+    key = f"{first}_to_{second}"
+    rotation = np.asarray(pair_transforms[f"{key}_R"], dtype=float)
+    translation = np.asarray(pair_transforms[f"{key}_global_t"], dtype=float)
+    if source != first:
+        rotation = rotation.T
+        translation = -rotation @ translation
+    target_xyz = np.einsum("ij,fkj->fki", rotation, source_xyz) + translation
+    valid = np.isfinite(target_xyz).all(2) & (target_xyz[:, :, 2] > 0)
+    projected = np.full((*target_xyz.shape[:2], 2), np.nan)
+    if valid.any():
+        image, _ = cv2.projectPoints(target_xyz[valid].reshape(-1, 1, 3),
+                                     np.zeros(3), np.zeros(3), matrix, distortion)
+        projected[valid] = image.reshape(-1, 2)
+    return projected, valid
+
+
 def frame_median(error: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     count = np.isfinite(error).sum(axis=1)
     with warnings.catch_warnings():

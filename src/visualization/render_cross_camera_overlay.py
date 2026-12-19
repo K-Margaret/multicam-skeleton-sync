@@ -12,20 +12,16 @@ import numpy as np
 from src.pipeline.multicam_config import OUTPUT_ROOT, video_paths
 from src.registration.fit_camera_transforms import MODES
 from src.analysis.plot_multicam_quality import (load_npz, project_to_camera,
-                                      quality_filename, transforms_for_mode,
-                                      visual_mode_name)
+                                      project_direct_pair, quality_filename,
+                                      transforms_for_mode, visual_mode_name)
+from src.visualization.skeleton_edges import BODY_EDGES
 
 
 CAMERAS = ("camera1", "camera2", "camera3")
-BODY_EDGES = ((11, 12), (11, 13), (13, 15), (15, 17), (15, 19), (15, 21),
-              (12, 14), (14, 16), (16, 18), (16, 20), (16, 22),
-              (11, 23), (12, 24), (23, 24), (23, 25), (24, 26),
-              (25, 27), (26, 28), (27, 29), (28, 30), (29, 31), (30, 32))
-# OpenCV colors are BGR. A source camera keeps the same color in both views.
+# OpenCV colors are BGR. Every skeleton keeps its camera's color in all views.
 SOURCE_COLORS = {"camera1": (235, 190, 45),  # cyan
                  "camera2": (55, 175, 245),  # amber
                  "camera3": (210, 80, 225)}  # magenta
-OBSERVED_COLOR = (245, 245, 245)
 HEADER_HEIGHT = 82
 
 
@@ -63,7 +59,7 @@ def draw_panel(image: np.ndarray, camera: str, index: int, frame: int,
         observed, fused[f"{camera}_weight"][index] > 0,
         native_width, native_height)
     sources = [source for source in CAMERAS if source != camera]
-    # Draw projections first, then the original 2D detection as white markers.
+    # Draw projections first, then the target camera's observed 2D skeleton.
     errors = {}
     for source in sources:
         uv = projected[source, camera][index]
@@ -75,14 +71,15 @@ def draw_panel(image: np.ndarray, camera: str, index: int, frame: int,
         common = good & observed_valid
         errors[source] = (float(np.median(np.linalg.norm(
             uv[common] - observed[common], axis=1))) if common.any() else None)
-    draw_skeleton(panel, observed, observed_valid, OBSERVED_COLOR, scale)
+    own_color = SOURCE_COLORS[camera]
+    draw_skeleton(panel, observed, observed_valid, own_color, scale)
     header = np.full((HEADER_HEIGHT, width, 3), 24, np.uint8)
     cv2.putText(header, f"{sequence} | {mode} | CAMERA {camera[-1]} | frame {frame} | {time_s:.2f} s",
                 (16, 29), cv2.FONT_HERSHEY_SIMPLEX, .62, (245, 245, 245), 2,
                 cv2.LINE_AA)
-    cv2.circle(header, (23, 57), 6, OBSERVED_COLOR, -1, cv2.LINE_AA)
+    cv2.circle(header, (23, 57), 6, own_color, -1, cv2.LINE_AA)
     cv2.putText(header, "2D observed", (38, 63), cv2.FONT_HERSHEY_SIMPLEX,
-                .46, OBSERVED_COLOR, 1, cv2.LINE_AA)
+                .46, own_color, 1, cv2.LINE_AA)
     for position, source in zip((240, 570), sources):
         color = SOURCE_COLORS[source]
         cv2.circle(header, (position, 57), 6, color, -1, cv2.LINE_AA)
@@ -116,7 +113,8 @@ def render(sequence: str, mode: str, root: Path, out: Path, preview: Path,
            display_label: str | None = None,
            fused_path: Path | None = None,
            transform_path: Path | None = None,
-           pose_path: Path | None = None) -> dict:
+           pose_path: Path | None = None,
+           direct_pairs_path: Path | None = None) -> dict:
     if not shutil.which("ffmpeg"):
         raise RuntimeError("ffmpeg is required")
     pose_source = pose_path or root / "poses" / f"{sequence}.npz"
@@ -132,6 +130,7 @@ def render(sequence: str, mode: str, root: Path, out: Path, preview: Path,
     fps = 1 / float(np.median(np.diff(times[selected])))
     transforms = transforms_for_mode(mode, sequence, root, len(frames),
                                      transform_path)
+    direct_pairs = load_npz(direct_pairs_path) if direct_pairs_path else None
     projected, depth_valid = {}, {}
     for target in CAMERAS:
         matrix = np.load(root / "calibration" / f"{target}_K.npy")
@@ -139,9 +138,14 @@ def render(sequence: str, mode: str, root: Path, out: Path, preview: Path,
         for source in CAMERAS:
             if source == target:
                 continue
-            uv, good = project_to_camera(
-                fused[f"{source}_aligned_xyz"], target, transforms,
-                matrix, distortion)
+            if direct_pairs is None:
+                uv, good = project_to_camera(
+                    fused[f"{source}_aligned_xyz"], target, transforms,
+                    matrix, distortion)
+            else:
+                uv, good = project_direct_pair(
+                    pose[f"{source}_camera_xyz"], source, target,
+                    direct_pairs, matrix, distortion)
             projected[source, target] = uv
             depth_valid[source, target] = good
     paths = video_paths(sequence)
@@ -214,10 +218,12 @@ def render(sequence: str, mode: str, root: Path, out: Path, preview: Path,
             "fused_input": str(fused_path or root / "samples" / sequence / mode / "fused.npz"),
             "pose_input": str(pose_source),
             "transform_input": str(transform_path) if transform_path else None,
+            "direct_pair_transform_input": (str(direct_pairs_path)
+                                            if direct_pairs_path else None),
             "video_frames": len(selected), "panel_order": list(CAMERAS),
-            "colors_bgr": {"observed_2d": OBSERVED_COLOR, **SOURCE_COLORS},
+            "colors_bgr": SOURCE_COLORS,
             "unreadable_source_frames": unreadable,
-            "description": "White = target MediaPipe 2D; cyan/amber/magenta = camera 1/2/3 3D projected into target view"}
+            "description": "Observed 2D and projected 3D skeletons use cyan/amber/magenta for cameras 1/2/3 in every panel"}
 
 
 def main() -> None:
@@ -234,6 +240,8 @@ def main() -> None:
     parser.add_argument("--fused", type=Path, help="Use a separately fused skeleton NPZ")
     parser.add_argument("--transforms", type=Path, help="Use a specific R/T NPZ")
     parser.add_argument("--pose", type=Path, help="Use a specific pose NPZ")
+    parser.add_argument("--direct-pairs", type=Path,
+                        help="Project each camera pair with its direct R/T, including camera 2 to 3")
     args = parser.parse_args()
     if args.stride < 1 or args.width < 320 or args.width % 2:
         parser.error("--stride must be positive and --width must be even and at least 320")
@@ -243,7 +251,8 @@ def main() -> None:
                                / quality_filename(args.mode, "cross_camera_overlay_preview"))
     summary = render(args.sequence, args.mode, args.root, out, preview,
                      args.stride, args.max_frames, args.width,
-                     args.display_label, args.fused, args.transforms, args.pose)
+                     args.display_label, args.fused, args.transforms, args.pose,
+                     args.direct_pairs)
     summary_path = ((args.fused.parent if args.fused else
                      args.root / "samples" / args.sequence / args.mode)
                     / "cross_camera_overlay_summary.json")

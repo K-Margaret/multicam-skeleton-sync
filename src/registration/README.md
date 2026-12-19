@@ -2,6 +2,36 @@
 
 Run commands from the repository root. See the [project overview](../../README.md).
 
+## Compose camera translations from own-view pose placement
+
+For synchronized translation-only MediaPipe pose caches, each camera has a
+per-frame own-view translation `T_i = camera_i_xyz - world_i_xyz`. Given a
+fixed rotation from camera `i` to camera `j`, estimate the pairwise camera
+translation in each frame as `t_ij = T_j - R_ij T_i`, then use a robust
+median across frames. The experiment computes camera 1→2, 1→3, and 2→3
+directly. The same fitting-video rotation is held fixed when composing
+translations from the fitting recording or from J, so the comparisons isolate
+the translation source.
+
+```bash
+./.venv/bin/python -m src.registration.compose_camera_translations J --render
+```
+
+Outputs are under `outputs/recording02/samples/J/own_t_composition/` for
+transform arrays, framewise translation candidates, fusion arrays and summary
+metrics. Pixel-error plots are under `plots/quality/J/`; 2D cross-camera
+overlays, 3D camera skeleton views and vertical comparisons are under
+`plots/videos/J/`, with `own_t` in their names. Both recordings' world pose
+origins are only approximately the same hip point. Consequently this method
+is a diagnostic estimate, and J-derived translations evaluated on J are
+in-sample.
+The current J video folder keeps the combined comparisons; running `--render`
+recreates the standalone clips used to build them.
+The 2D overlays apply each pair's own direct translation, including camera
+2→3. The 3D fusion retains camera 1 as the common base, so camera 2→3 in
+that 3D space is routed through camera 1. The summary records the difference
+between direct camera 2→3 and the route through camera 1.
+
 ## Independent skeleton registration
 
 Start with the paired camera-space 3D joints from the [pose extraction guide](../pose/README.md).
