@@ -1,6 +1,7 @@
 """Synthetic geometry checks for three-camera fusion."""
 
 import sys
+import unittest
 from pathlib import Path
 
 import numpy as np
@@ -9,7 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.fusion.fuse_multicam import fuse_three
 
 
-def test_three_camera_inverse_transform_and_visibility_average():
+class Recording02FusionTests(unittest.TestCase):
+  def test_three_camera_inverse_transform_and_visibility_average(self):
     body = np.zeros((4, 33, 3), float)
     body[:, :, 0] = np.arange(33)
     body[:, :, 2] = 4.

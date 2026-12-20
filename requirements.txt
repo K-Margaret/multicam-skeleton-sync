@@ -5,5 +5,4 @@ opencv-python
 matplotlib
 mediapipe
 ai-edge-litert>=2.4,<3
-torch
-torchvision
+scipy

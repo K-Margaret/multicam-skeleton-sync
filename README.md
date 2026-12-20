@@ -1,42 +1,43 @@
-# multicam-skeleton-sync
+# Multi-camera skeleton alignment — submission
 
-Tools for multicamera calibration, 3D skeleton alignment and fusion, and pose
-visualization. The project includes a two-camera demonstration and a
-three-camera pipeline with a `recording02` preset.
+This branch contains the code used for the three-camera alignment report: intrinsic calibration, MediaPipe pose extraction and translation-only placement, camera-space fitting, raw-pose rotation fitting, the six-route comparison, visibility-weighted fusion, and motion embeddings. Older exploratory analyses and viewers have been removed.
 
-## Get started
+The report and its figures are separate deliverables. Raw videos, model weights, generated pose caches, and video-derived images are not tracked in this code branch.
 
-Install dependencies with `pip install -r requirements.txt`, then run commands
-from the repository root. For the three-camera pipeline:
+## Recording labels
+
+| Report label | Saved recording key |
+| --- | --- |
+| Fitting video | `rt` |
+| Subject 1 | `K` |
+| Subject 2 | `J` |
+| Subject 3 | `M` |
+| Subject 4 | `Y` |
+
+`camera1` is the left view, `camera3` the center view, and `camera2` the right view. The camera codes remain in saved data paths and array keys; figures and report text use the spatial names.
+
+## Run the analysis
+
+Use Python 3.11 from the repository root. Install `requirements.txt` in a virtual environment and provide the MediaPipe pose model and synchronized camera videos. The default recording layout is described in `src/pipeline/multicam_config.py`; other layouts can use `--layout manifest --video-manifest <file>`.
 
 ```bash
-./.venv/bin/python -m src.pipeline.process_multicam
+python -m pip install -r requirements.txt
+python -m src.pipeline.process_multicam --placement translation_only --sequences K J M Y
+for subject in K J M Y; do
+  python -m src.analysis.raw_pose_rotation_transfer "$subject"
+done
+python -m src.analysis.report_routes --output-root outputs/recording02 \
+  --out outputs/recording02/report_routes.csv
 ```
 
-The default input layout is `assets/recordings/recording02/`; the default
-output root is `outputs/recording02/`. Use `--layout manifest` and
-`--video-manifest` for another recording. See the [pipeline guide](src/pipeline/README.md)
-for the manifest format, fitting modes, outputs, and other options. The
-recordings, model weights, and generated outputs are kept outside Git.
+The last command scores all six directed camera transfers on a common visible-joint mask for each subject. Its six route names correspond to the result tables in the report. The fitting-video camera transform is read from the translation-only fitting cache; each scored recording keeps its own placement translations. To regenerate the selected left-to-center projection examples, run `python -m src.analysis.plot_report_transfer_examples --output-root outputs/recording02 --out-dir outputs/report_figures`.
 
-## Code and guides
+The report's 3D distances use the saved nominal scale. The checkerboard square size in these saved calibrations was a placeholder, so the distance unit is approximate. Equal frame indices are treated as synchronized; the repository does not independently verify timing. None of the agreement scores are ground-truth pose accuracy.
 
-All programs live physically under `src/`. Run an individual command as
-`./.venv/bin/python -m src.<folder>.<module>`. Each guide covers its commands,
-methods, and result files:
+## Checks
 
-| Folder | Purpose |
-| --- | --- |
-| [calibration](src/calibration/README.md) | Camera intrinsics and distortion from checkerboards |
-| [pose](src/pose/README.md) | MediaPipe extraction and placement in camera coordinates |
-| [registration](src/registration/README.md) | 2D and 3D camera transforms, RANSAC, and ICP |
-| [fusion](src/fusion/README.md) | Visibility-weighted 3D skeleton fusion |
-| [analysis](src/analysis/README.md) | Cross-camera errors, fit comparisons, and motion-bin diagnostics |
-| [visualization](src/visualization/README.md) | Overlays, trajectory maps, and demo videos |
-| [pipeline](src/pipeline/README.md) | End-to-end processing and the `recording02` preset |
+```bash
+python -m unittest discover -s tests -v
+```
 
-For the two-camera workflow, start with [calibration](src/calibration/README.md),
-then [pose extraction](src/pose/README.md),
-[registration](src/registration/README.md),
-[fusion](src/fusion/README.md), and
-[visualization](src/visualization/README.md).
+The report-route command was also checked against the saved outputs for all four subjects: its overall pixel and 3D values reproduce the published tables to the reported precision.
