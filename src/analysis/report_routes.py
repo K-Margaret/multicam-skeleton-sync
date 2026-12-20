@@ -127,11 +127,13 @@ def raw_xyz(pose, rotations, placements):
     return result
 
 
-def filtered_mean(rotations):
+def filtered_mean(rotations, return_details=False):
     valid = np.isfinite(rotations).all((1, 2))
     accepted = valid.copy()
     if valid.sum() < 6:
         raise ValueError('Too few frame rotations')
+    history = []
+    stabilized = False
     for _ in range(10):
         center = mean_rotation(rotations[accepted])
         angles = np.full(len(rotations), np.nan)
@@ -141,12 +143,33 @@ def filtered_mean(rotations):
         cutoff = max(5., float(median + 3 * 1.4826
                                 * np.median(np.abs(current - median))))
         new = valid & (angles <= cutoff)
+        history.append({'retained_frames': int(new.sum()),
+                        'cutoff_deg': cutoff})
         if new.sum() < 6:
             raise ValueError('Too few retained rotations')
         if np.array_equal(new, accepted):
+            stabilized = True
             break
         accepted = new
-    return mean_rotation(rotations[accepted])
+    result = mean_rotation(rotations[accepted])
+    if return_details:
+        return result, {'valid_frames': int(valid.sum()),
+                        'retained_frames': int(accepted.sum()),
+                        'passes': len(history), 'stabilized': stabilized,
+                        'history': history}
+    return result
+
+
+def filter_diagnostics(root, subject):
+    """Record the actual rejection passes for each raw-pose camera pair."""
+    raw = load_npz(root / 'raw_pose_rotation_transfer' / subject
+                   / 'raw_pose_rotation_transfer.npz')
+    details = {}
+    for first, second in PAIRS:
+        _, summary = filtered_mean(raw[f'{first}_to_{second}_R'],
+                                   return_details=True)
+        details[f'{first}_to_{second}'] = summary
+    return details
 
 
 def fixed_raw_rotations(pose, raw, method):
@@ -238,14 +261,18 @@ def main():
     parser.add_argument('--out', type=Path, default=OUTPUT_ROOT / 'report_routes.csv')
     args = parser.parse_args()
     rows = []
+    diagnostics = {}
     for subject in args.subjects:
         print('Scoring', subject, flush=True)
         rows.extend(evaluate_subject(args.output_root, subject))
+        diagnostics[subject] = filter_diagnostics(args.output_root, subject)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open('w', newline='') as handle:
         writer = csv.DictWriter(handle, fieldnames=rows[0].keys())
         writer.writeheader()
         writer.writerows(rows)
+    args.out.with_suffix('.filter.json').write_text(
+        json.dumps(diagnostics, indent=2) + '\n')
     print(args.out)
 
 
