@@ -10,10 +10,27 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.analysis.raw_pose_rotation_transfer import (evaluate, fit_origin_rotation,
+                                                     fit_origin_rotation_ransac,
                                                      placement_translation)
 
 
 class RawPoseRotationTransferTests(unittest.TestCase):
+  def test_ransac_rotation_rejects_bad_joint_estimates(self):
+    rng = np.random.default_rng(42)
+    source = rng.normal(scale=.25, size=(30, 3))
+    angle = np.deg2rad(28)
+    expected = np.array([[np.cos(angle), -np.sin(angle), 0.],
+                         [np.sin(angle), np.cos(angle), 0.], [0., 0., 1.]])
+    target = source @ expected.T + rng.normal(scale=.002, size=(30, 3))
+    target[::5] += rng.normal(scale=.6, size=(6, 3))
+    fitted = fit_origin_rotation_ransac(source, target,
+                                        threshold_m=.05, iterations=200, seed=7)
+    self.assertGreaterEqual(fitted['inliers'].sum(), 23)
+    self.assertLess(np.linalg.norm(fitted['rotation'] - expected), .03)
+    np.testing.assert_allclose(fitted['rotation'] @ fitted['rotation'].T,
+                               np.eye(3), atol=1e-12)
+    self.assertAlmostEqual(np.linalg.det(fitted['rotation']), 1., places=12)
+
   def test_origin_rotation_and_target_placement_project_exactly(self):
     with TemporaryDirectory() as directory:
       self.check_exact_projection(Path(directory))

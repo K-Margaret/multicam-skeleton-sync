@@ -13,7 +13,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from src.analysis.raw_pose_rotation_transfer import fit_origin_rotation
+from src.analysis.raw_pose_rotation_transfer import fit_origin_rotation_ransac
 from src.pipeline.multicam_config import OUTPUT_ROOT
 from src.registration.rigid_registration import (fit_rigid_ransac, mean_rotation,
                                                  rotation_angle_deg)
@@ -182,7 +182,9 @@ def fixed_raw_rotations(pose, raw, method):
                     & (pose[f'{first}_visibility'] >= .5)
                     & (pose[f'{second}_visibility'] >= .5))
             good[:, :11] = False
-            rotation = fit_origin_rotation(x[good], y[good])
+            rotation = fit_origin_rotation_ransac(
+                x[good], y[good], threshold_m=.15,
+                iterations=600, seed=0)['rotation']
         else:
             rotation = filtered_mean(raw[f'{first}_to_{second}_R'])
         result[first, second] = rotation

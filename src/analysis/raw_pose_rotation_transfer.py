@@ -1,4 +1,4 @@
-"""Transfer raw MediaPipe poses by a framewise rotation and target placement.
+"""Transfer raw MediaPipe poses by a framewise robust rotation and target placement.
 
 For synchronized hip-centred world poses W_a and W_b, fit only R_ab in each
 frame, then project R_ab W_a + p_b with camera b's intrinsics. The target's
@@ -42,6 +42,48 @@ def fit_origin_rotation(source: np.ndarray, target: np.ndarray) -> np.ndarray:
     return vt.T @ correction @ u.T
 
 
+def fit_origin_rotation_ransac(source: np.ndarray, target: np.ndarray, *,
+                               threshold_m: float = .15, iterations: int = 100,
+                               min_inliers: int = 6, seed: int = 0) -> dict:
+    """Origin-constrained RANSAC; SVD solves each candidate and the inlier refit."""
+    source = np.asarray(source, dtype=float)
+    target = np.asarray(target, dtype=float)
+    if source.shape != target.shape or source.ndim != 2 or source.shape[1] != 3:
+        raise ValueError('Source and target must be matching (N, 3) arrays')
+    if len(source) < min_inliers or min_inliers < 3 or threshold_m <= 0 or iterations < 1:
+        raise ValueError('Invalid RANSAC sample count or settings')
+    if not np.isfinite(source).all() or not np.isfinite(target).all():
+        raise ValueError('RANSAC inputs must be finite')
+    rng = np.random.default_rng(seed)
+    best_mask = None
+    best_score = (-1, -np.inf)
+    for _ in range(iterations):
+        sample = rng.choice(len(source), 3, replace=False)
+        try:
+            rotation = fit_origin_rotation(source[sample], target[sample])
+        except ValueError:
+            continue
+        residual = np.linalg.norm(source @ rotation.T - target, axis=1)
+        inliers = residual <= threshold_m
+        if inliers.sum() < min_inliers:
+            continue
+        score = (int(inliers.sum()), -float(np.mean(residual[inliers] ** 2)))
+        if score > best_score:
+            best_mask, best_score = inliers, score
+    if best_mask is None:
+        raise ValueError('No origin-constrained rotation has enough inliers')
+    for _ in range(3):
+        rotation = fit_origin_rotation(source[best_mask], target[best_mask])
+        residual = np.linalg.norm(source @ rotation.T - target, axis=1)
+        updated = residual <= threshold_m
+        if updated.sum() < min_inliers or np.array_equal(updated, best_mask):
+            break
+        best_mask = updated
+    rotation = fit_origin_rotation(source[best_mask], target[best_mask])
+    residual = np.linalg.norm(source @ rotation.T - target, axis=1)
+    return {'rotation': rotation, 'inliers': best_mask, 'residual_m': residual}
+
+
 def placement_translation(world: np.ndarray, placed: np.ndarray,
                           valid: np.ndarray) -> np.ndarray:
     """Recover a translation-only placement, rejecting an R+t pose cache."""
@@ -54,7 +96,9 @@ def placement_translation(world: np.ndarray, placed: np.ndarray,
     return translation
 
 
-def evaluate(pose: dict, calibration: Path, visibility: float = .5) -> dict:
+def evaluate(pose: dict, calibration: Path, visibility: float = .5, *,
+             ransac_threshold_m: float = .15,
+             ransac_iterations: int = 100) -> dict:
     count = len(pose["frames"])
     world = {c: np.asarray(pose[f"{c}_world_xyz"], float) for c in CAMERAS}
     placed = {c: np.asarray(pose[f"{c}_camera_xyz"], float) for c in CAMERAS}
@@ -75,11 +119,12 @@ def evaluate(pose: dict, calibration: Path, visibility: float = .5) -> dict:
     result = {"frames": pose["frames"], "fps": pose["fps"]}
     for c in CAMERAS:
         result[f"{c}_placement_t"] = placements[c]
-    for first, second in PAIRS:
+    for pair_index, (first, second) in enumerate(PAIRS):
         key = f"{first}_to_{second}"
         rotations = np.full((count, 3, 3), np.nan)
         residual = np.full(count, np.nan)
         fit_counts = np.zeros(count, int)
+        inlier_counts = np.zeros(count, int)
         for frame in range(count):
             good = (np.isfinite(world[first][frame]).all(1)
                     & np.isfinite(world[second][frame]).all(1)
@@ -87,20 +132,23 @@ def evaluate(pose: dict, calibration: Path, visibility: float = .5) -> dict:
                     & (visible[second][frame] >= visibility))
             good[:11] = False
             fit_counts[frame] = good.sum()
-            if good.sum() < 3:
+            if good.sum() < 6:
                 continue
             try:
-                rotation = fit_origin_rotation(world[first][frame, good],
-                                               world[second][frame, good])
+                fitted = fit_origin_rotation_ransac(
+                    world[first][frame, good], world[second][frame, good],
+                    threshold_m=ransac_threshold_m, iterations=ransac_iterations,
+                    seed=pair_index * 100000 + frame)
             except ValueError:
                 continue
+            rotation = fitted['rotation']
             rotations[frame] = rotation
-            residual[frame] = np.median(np.linalg.norm(
-                world[first][frame, good] @ rotation.T
-                - world[second][frame, good], axis=1))
+            inlier_counts[frame] = int(fitted['inliers'].sum())
+            residual[frame] = float(np.median(fitted['residual_m'][fitted['inliers']]))
         result[f"{key}_R"] = rotations
         result[f"{key}_raw_3d_median_residual_m"] = residual
         result[f"{key}_fit_joint_count"] = fit_counts
+        result[f"{key}_inlier_joint_count"] = inlier_counts
         for source, target, rotation_series in (
                 (first, second, rotations),
                 (second, first, rotations.transpose(0, 2, 1))):
@@ -137,7 +185,7 @@ def evaluate(pose: dict, calibration: Path, visibility: float = .5) -> dict:
 def summarize(result: dict, sequence: str) -> dict:
     directions = [f"{a}_to_{b}" for a, b in PAIRS for a, b in ((a, b), (b, a))]
     summary = {"sequence": sequence, "frames": len(result["frames"]),
-               "method": "framewise origin-constrained raw MediaPipe 3D Procrustes R, then target-camera placement and projection",
+               "method": "framewise origin-constrained raw MediaPipe 3D RANSAC rotation, then target-camera placement and projection",
                "limitation": "The target placement and rotation use the evaluated frame and joints. Errors are in-sample agreement with MediaPipe 2D detections, not calibrated camera accuracy.",
                "directions": {}, "pairs": {}}
     for direction in directions:
@@ -159,6 +207,7 @@ def summarize(result: dict, sequence: str) -> dict:
                     for i in range(1, len(rotations)) if valid[i - 1] and valid[i]]
         summary["pairs"][key] = {
             "fitted_frames": int(valid.sum()),
+            "median_inlier_joints": float(np.median(result[f"{key}_inlier_joint_count"][valid])) if valid.any() else None,
             "median_raw_3d_residual_m": float(np.nanmedian(result[f"{key}_raw_3d_median_residual_m"])) if valid.any() else None,
             "median_adjacent_rotation_change_deg": float(np.median(adjacent)) if adjacent else None}
     return summary
@@ -198,6 +247,8 @@ def main() -> None:
     parser.add_argument("--calibration", type=Path, default=OUTPUT_ROOT / "calibration")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--visibility", type=float, default=.5)
+    parser.add_argument("--ransac-threshold-m", type=float, default=.15)
+    parser.add_argument("--ransac-iterations", type=int, default=100)
     args = parser.parse_args()
     if not 0 <= args.visibility <= 1:
         parser.error("--visibility must lie in [0, 1]")
@@ -213,8 +264,12 @@ def main() -> None:
             pose_path = alternative
     with np.load(pose_path) as loaded:
         pose = {key: loaded[key] for key in loaded.files}
-    result = evaluate(pose, args.calibration, args.visibility)
+    result = evaluate(pose, args.calibration, args.visibility,
+                      ransac_threshold_m=args.ransac_threshold_m,
+                      ransac_iterations=args.ransac_iterations)
     summary = summarize(result, args.sequence)
+    summary['ransac_threshold_m'] = args.ransac_threshold_m
+    summary['ransac_iterations_per_frame_pair'] = args.ransac_iterations
     summary["pose_source"] = str(pose_path)
     save(result, summary, args.out or OUTPUT_ROOT / "raw_pose_rotation_transfer" / args.sequence)
     print(json.dumps(summary, indent=2))
